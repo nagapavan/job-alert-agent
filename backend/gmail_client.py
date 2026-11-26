@@ -20,6 +20,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from backend.email_shapes import cue_clause, cue_regex
+
 logger = logging.getLogger("gmail_client")
 
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
@@ -44,18 +46,8 @@ GMAIL_STATUS_SENDERS = (
     "OR from:googlealerts-noreply@google.com"
 )
 
-GMAIL_STATUS_SUBJECT_CUES = (
-    'OR subject:interview OR subject:offer OR subject:"next steps" '
-    'OR subject:regret OR subject:"not moving forward" '
-    'OR subject:applying OR subject:availability OR subject:scheduling '
-    'OR subject:assessment OR subject:"your application" OR subject:"was viewed" '
-    'OR subject:opportunity OR subject:application '
-    # Employer career-portal digests: "New jobs at <Employer>", "New jobs posted from
-    # careers.<employer>.com", "New job(s) match your search", "Jobs for you", "Top jobs".
-    'OR subject:"new job" OR subject:"new jobs" OR subject:"job match" '
-    'OR subject:"jobs for you" OR subject:"top jobs" OR subject:"match your search" '
-    'OR subject:"open positions" OR subject:"career opportunities" OR subject:"job opportunity"'
-)
+GMAIL_STATUS_SUBJECT_CUES = "OR " + cue_clause()
+
 
 # Alert senders never appear in the status pass, so their volume cannot push status mail out
 # of the window.
@@ -417,11 +409,7 @@ def fetch_message_body(service, message_id: str, max_chars: int = 6000) -> str:
     return text[:max_chars].strip()
 
 
-_STATUS_SUBJECT_CUE_RE = re.compile(
-    r"\b(?:interview|screening|screen|rejection|rejected|regret|not\s+moving\s+forward|"
-    r"offer|application|next\s+steps|schedul\w*|availability|assessment)\b",
-    re.I,
-)
+_STATUS_SUBJECT_CUE_RE = cue_regex()
 
 
 def _thread_is_linked(db, thread_id: str) -> bool:

@@ -1,0 +1,97 @@
+"""Category correctness for the status-mail shapes measured in the 7-day audit.
+
+The corpus is synthetic: every row keeps the *shape* of a real subject and masks the identities,
+so these cases encode the defect without carrying mailbox data into the repo.
+"""
+
+import pytest
+
+from backend.email_classifier import classify_email
+from backend.email_shapes import QUERY_TERMS, cue_clause
+from backend.gmail_client import build_status_query
+
+SHAPES = [
+    # (subject, snippet, sender, expected category, expected rule id)
+    ("Application successful: Globex - Senior Backend Engineer (5 yrs)", "",
+     "no-reply@jobsplatform.example", "application_received", "application.receipt"),
+    ("Thank you for your application - Globex's hiring team", "",
+     "recruiting@globex.com", "application_received", "application.receipt"),
+    ("Your application was viewed by Globex", "",
+     "no-reply@jobboard.example", "application_received", "application.receipt"),
+    ("Your application for Lead Engineer was delivered", "",
+     "no-reply@jobsplatform.example", "application_received", "application.receipt"),
+    ("Invitation from an unknown sender: Globex Technical Video Interview - Ada L @ Wed Nov 25",
+     "You have been invited to attend", "recruiting@globex.com", "interview", "interview.invite_text"),
+    ("Globex in-person panel interview confirmation", "",
+     "recruiting@globex.com", "interview", "interview.invite_text"),
+    ("Screen with Globex - Principal Software Engineer (200061049)",
+     "Screening/R1 - Coding", "recruiter@globex.com", "interview", "interview.screening_round"),
+    ("Action Requested: Please confirm your screen with Globex", "",
+     "recruiter@globex.com", "interview", "interview.screening_round"),
+    ("Your application", "We'd like to schedule an initial screening call.",
+     "jobs@acme.com", "screening", "screening.hr"),
+    ("Update on your application for the Lead Software Engineer position at Globex", "",
+     "recruiting@globex.com", "application_received", "application.update"),
+    ("Your Globex application for Lead Engineer", "",
+     "recruiting@globex.com", "application_received", "application.existing"),
+    ("Your interview results have been delivered to Globex", "",
+     "recruiting@globex.com", "general", ""),
+    ("[ada/job-alert-agent] PR run failed: CI - week 47", "1 check(s) not successful",
+     "notifications@github.com", "general", "guard.repo_notification"),
+    ("Application follow up", "", "recruiter@globex.com", "general", "guard.application_followup"),
+    ("Your application", "Unfortunately, we are not moving forward.",
+     "jobs@greenhouse.io", "rejection", "rejection.phrase"),
+]
+
+
+@pytest.mark.parametrize("subject,snippet,sender,category,rule", SHAPES)
+def test_shape_classifies_to_expected_category(subject, snippet, sender, category, rule):
+    result = classify_email(subject, snippet, sender)
+    assert result["category"] == category, (subject, result)
+    if rule:
+        assert any(m.startswith(rule) for m in result["matched"]), (subject, result)
+
+
+def test_screening_round_beats_hr_screen_only_when_it_is_a_round():
+    # An HR-only screen stays its own stage; a technical round is an interview.
+    assert classify_email("Recruiter screen with Globex", "", "r@globex.com")["category"] == "screening"
+    assert classify_email("Technical screen with Globex", "", "r@globex.com")["category"] == "interview"
+
+
+def test_personal_calendar_invite_is_not_a_status_event():
+    calendar = "Google Calendar <calendar-notification@google.com>"
+    assert classify_email("Dentist appointment", "", calendar)["category"] == "general"
+    assert classify_email(
+        "Invitation: Globex Technical Video Interview", "", calendar
+    )["category"] == "interview"
+
+
+def test_finance_and_receipt_noise_never_becomes_a_decision():
+    assert classify_email("Transaction successful", "Your payment was successful",
+                          "alerts@bank.example")["category"] == "general"
+    assert classify_email("Your order was delivered", "", "shop@example.com")["category"] == "general"
+
+
+def test_weak_receipt_stays_below_the_mutation_threshold():
+    # "your <brand> application" alone says an application exists, not that it was received:
+    # it must land under EMAIL_STATUS_MIN_CONFIDENCE so it is staged, never applied.
+    weak = classify_email("Your Globex application for Lead Engineer", "", "r@globex.com")
+    assert weak["confidence"] < 0.6
+    strong = classify_email("Thank you for your application", "", "r@globex.com")
+    assert strong["confidence"] >= 0.6
+
+
+def test_every_rule_is_searchable_by_the_status_query():
+    query = build_status_query()
+    for term in QUERY_TERMS:
+        assert term in query, term
+    for cue in ('subject:screen', 'subject:"screen with"', 'subject:"was viewed"'):
+        assert cue in query, cue
+
+
+def test_query_and_classifier_share_one_vocabulary():
+    # The cue clause is generated from the rule table, so adding a shape cannot leave the query
+    # behind (or the reverse) without this failing.
+    clause = cue_clause()
+    for cue in ('subject:interview', 'subject:"your application"', 'subject:application'):
+        assert cue in clause, cue

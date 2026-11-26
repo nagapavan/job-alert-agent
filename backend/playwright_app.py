@@ -201,121 +201,18 @@ def run_interactive_session(
 # Gmail Job Alerts & Response Email Scanner
 # -------------------------------------------------------------
 
-# Known ATS / job-board / recruiter sender domains. A decision email coming from one of
-# these is a strong hiring signal (raises classification confidence).
-EMAIL_ATS_SENDER_DOMAINS = (
-    "greenhouse.io", "greenhouse-mail.io", "lever.co", "ashbyhq.com", "myworkdayjobs.com",
-    "workday.com", "smartrecruiters.com", "icims.com", "linkedin.com", "jobs.lever.co",
-)
-
-EMAIL_REJECTION_PHRASES = [
-    "not moving forward", "other candidates", "unfortunately",
-    "decided to pursue", "regret to inform", "not selected",
-    "won't be moving forward", "position has been filled",
-    "will not be moving forward", "wish you all the luck",
-    "keep your resume on file", "no longer under consideration",
-    "decided to move forward with other", "move forward with other candidates",
-    "will not be proceeding", "not be proceeding",
-    "decided to go in a different direction", "move in a different direction",
-    "not successful", "unsuccessful", "we regret to inform",
-    "decided not to proceed", "pursue other candidates", "not a match",
-    "gone with another candidate", "will not be extending an offer",
-    "no longer being considered", "wish you the best", "wish you all the best",
-]
-
-EMAIL_OFFER_PHRASES = [
-    "offer letter", "job offer", "offer of employment", "pleased to offer",
-    "delighted to offer", "would like to offer", "we are offering", "verbal offer",
-    "compensation package", "offer for the position", "extend an offer",
-]
-
-EMAIL_INTERVIEW_PHRASES = [
-    "interview", "schedule a time", "phone screen", "next steps",
-    "invitation to interview", "take-home assessment", "technical screen",
-    "recruiter screen", "hiring manager screen", "assessment invitation",
-    "schedule your interview", "interview availability", "google meet interview",
-    "virtual interview", "video interview", "phone screening", "technical phone screening",
-    "virtual round", "self-schedule", "invitation to self-schedule", "interview confirmation",
-    "technical interview", "loop interview", "call/invites"
-]
-
-EMAIL_SCREENING_PHRASES = [
-    "initial screening", "screening call", "screening round", "screening process",
-    "recruiter screening", "intro call", "introduction call", "initial call",
-]
-
-EMAIL_ALERT_PHRASES = [
-    "google alert", "job alert", "new jobs", "open roles", "matching jobs",
-    "recommended for you", "positions open", "careers at", "openings at",
-    "job recommendations", "new opportunities", "jobs matching", "jobs/alerts",
-    "sees you as a top applicant", "role at", "opportunities at", "opportunity at",
-    # Recruiter / agency cold outreach forwarding a JD (issue #82).
-    "job opportunity", "opportunity with", "opportunity for", "jd for",
-    "job description", "please find below", "greetings from", "hiring for",
-    "we are hiring", "position with", "role with", "on behalf of",
-    # Employer career-portal digests (Microsoft Careers, EY Job Alerts, MyGreenhouse, Hirist).
-    "new jobs posted", "new jobs at", "new job match", "match your search",
-    "jobs for you", "top jobs", "open positions", "career opportunities",
-    "recommended jobs"
-]
-
-EMAIL_APPLICATION_PHRASES = [
-    "thank you for applying", "application received", "we received your application",
-    "application submitted", "jobs/applications"
-]
-
-# Subjects that mention an interview but are *about* an interview that already happened — a
-# feedback request or survey. Classifying them as an interview invite recorded "interview"
-# outcomes for rows the operator never applied to (2026-11-16 cleanup, job 187).
-EMAIL_INTERVIEW_VETO_PHRASES = [
-    "interview experience", "interview feedback", "share your feedback",
-    "how did we do", "thank you for interviewing", "thanks for interviewing",
-    "post-interview", "post interview", "interview survey",
-]
-
-# Ordered by specificity/priority; the first category with a matched phrase wins.
-_EMAIL_CLASSIFICATION_ORDER = (
-    ("rejection", EMAIL_REJECTION_PHRASES),
-    ("offer", EMAIL_OFFER_PHRASES),
-    ("interview", EMAIL_INTERVIEW_PHRASES),
-    ("screening", EMAIL_SCREENING_PHRASES),
-    ("job_alert", EMAIL_ALERT_PHRASES),
-    ("application_received", EMAIL_APPLICATION_PHRASES),
-)
-
-
 def classify_email(subject: str, snippet: str = "", sender: str = "") -> Dict[str, Any]:
     """
     Heuristic email classifier with a confidence score (0.0–1.0).
 
-    Confidence starts at a base value, grows with the number of matched phrases, and is
-    boosted when the sender is a known ATS/recruiter domain. Callers should gate automatic
-    DB writes on confidence so a single weak keyword cannot mutate application state.
+    Delegates to :mod:`backend.email_classifier`, which scores the shared rule table in
+    :mod:`backend.email_shapes` (scope, priority, vetoes) instead of taking the first phrase that
+    matches, and rejects non-job shapes (CI notices, personal calendar invites, finance mail)
+    before any rule runs.
     """
-    text = f"{sender} {subject} {snippet}".lower()
-    sender_lower = (sender or "").lower()
-    ats_sender = any(domain in sender_lower for domain in EMAIL_ATS_SENDER_DOMAINS)
+    from backend.email_classifier import classify_email as _classify
 
-    for category, phrases in _EMAIL_CLASSIFICATION_ORDER:
-        matched = [p for p in phrases if p in text]
-        if not matched:
-            continue
-        if category == "interview" and any(
-            veto in text for veto in EMAIL_INTERVIEW_VETO_PHRASES
-        ):
-            # A feedback/survey mail mentions "interview" but is not an invitation.
-            continue
-        confidence = min(0.95, 0.45 + 0.2 * min(len(matched), 2))
-        if ats_sender:
-            confidence = min(0.98, confidence + 0.25)
-        return {
-            "category": category,
-            "confidence": round(confidence, 2),
-            "matched": matched[:5],
-            "ats_sender": ats_sender,
-        }
-
-    return {"category": "general", "confidence": 0.0, "matched": [], "ats_sender": ats_sender}
+    return _classify(subject, snippet, sender)
 
 
 def parse_email_classification(subject: str, snippet: str, sender: str = "") -> str:
