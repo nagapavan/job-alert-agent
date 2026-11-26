@@ -27,6 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend import channel_status
@@ -1183,13 +1184,20 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
     opportunities = 0
     error: Optional[str] = None
 
+    run_state: Dict[str, Any] = {}
+    busy = False
+
     _step(1, "Fetching mail")
     try:
-        events = gmail_client.run_gmail_sync(db, stats=stats)
+        events = gmail_client.run_gmail_sync(db, stats=stats, state_out=run_state)
         _step(2, "Classifying applications")
         updates = _apply_email_events_to_db(db, events)
         _step(3, "Recording opportunities")
         opportunities = _ingest_email_opportunities_to_db(db, events)
+    except gmail_client.GmailSyncBusy as exc:
+        busy = True
+        db.rollback()
+        logger.info(f"Gmail sync skipped: {exc}")
     except Exception as exc:  # noqa: BLE001 - the failure is the record we must keep
         error = str(exc)
         logger.error(f"Gmail sync failed: {exc}")
@@ -1197,7 +1205,12 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
         db.rollback()
 
     messages_matched = int(stats.get("messages_matched") or 0)
-    if error:
+    if busy:
+        channel_status.record(
+            outcomes, "gmail", channel_status.OK,
+            "a Gmail sync was already running; this trigger was skipped",
+        )
+    elif error:
         channel_status.record(outcomes, "gmail", channel_status.ERROR, error)
     elif not events:
         # A quiet mailbox is a valid zero. Only matched-but-unclassified mail is a
@@ -1227,6 +1240,8 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
         f"Gmail sync: {messages_matched} messages matched, {len(events)} events, "
         f"{updates} status updates, {opportunities} opportunities added."
     )
+    if busy:
+        summary = "Gmail sync skipped — a sync was already running."
     note = channel_status.describe(outcomes)
     if note:
         summary = f"{summary} Degraded — {note}"
@@ -1241,6 +1256,7 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
                     "status_messages": int(stats.get("status_messages_matched") or 0),
                     "alert_messages": int(stats.get("alert_messages_matched") or 0),
                     "emails_new": int(stats.get("new_processed") or 0),
+                    "unattributed_mails": int(stats.get("unattributed") or 0),
                     "events": len(events),
                     "status_updates": updates,
                     "opportunities_added": opportunities,
@@ -1254,6 +1270,10 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
         )
     )
     db.commit()
+    # The cursor moves only after the run's rows are durable. A rollback above leaves the
+    # previous window in place so the same messages are re-read instead of being skipped.
+    if not error and run_state:
+        gmail_client.save_sync_state(run_state)
     _step(4, "Done")
     return {
         "status": status,
@@ -4468,6 +4488,18 @@ def _email_is_suppressed(db, ev) -> bool:
     )
 
 
+def _find_staged_card(db, company: str, role: str):
+    """The already-staged card for this pair, whatever its state."""
+    return (
+        db.query(PendingEmailApplication)
+        .filter(
+            PendingEmailApplication.company.ilike(company),
+            PendingEmailApplication.role.ilike(role),
+        )
+        .first()
+    )
+
+
 def _stage_email_application(db, ev) -> bool:
     """Stages a non-auto-create application email into the anti-fatigue review queue.
 
@@ -4490,43 +4522,67 @@ def _stage_email_application(db, ev) -> bool:
     if _email_is_suppressed(db, ev):
         return False
     now_utc = datetime.datetime.now(datetime.timezone.utc)
-    pending = (
-        db.query(PendingEmailApplication)
-        .filter(
-            PendingEmailApplication.company.ilike(comp),
-            PendingEmailApplication.role.ilike(role),
-            PendingEmailApplication.state == "pending",
-        )
-        .first()
-    )
-    if pending:
-        pending.last_seen = now_utc
-        pending.email_count = (pending.email_count or 0) + 1
-        if ev.get("message_id"):
-            pending.message_id = ev["message_id"]
-        if ev.get("thread_id"):
-            pending.thread_id = ev["thread_id"]
-        if ev.get("event_type"):
-            pending.event_type = ev["event_type"]
+
+    def _bump(row) -> bool:
+        row.last_seen = now_utc
+        row.email_count = (row.email_count or 0) + 1
+        for key in ("message_id", "thread_id", "event_type"):
+            if ev.get(key):
+                setattr(row, key, ev[key])
         if ev.get("snippet"):
-            pending.snippet = (ev["snippet"] or "")[:SNIPPET_CHARS]
+            row.snippet = (ev["snippet"] or "")[:SNIPPET_CHARS]
         return True
-    db.add(
-        PendingEmailApplication(
-            company=comp,
-            domain=(ev.get("domain") or "").strip(),
-            role=role,
-            event_type=ev.get("event_type") or "application_received",
-            confidence=float(ev.get("confidence", 0.0) or 0.0),
-            first_seen=now_utc,
-            last_seen=now_utc,
-            email_count=1,
-            state="pending",
-            snippet=(ev.get("snippet") or "")[:SNIPPET_CHARS],
-            message_id=ev.get("message_id") or None,
-            thread_id=ev.get("thread_id") or None,
+
+    def _same_pair(row) -> bool:
+        return (
+            (row.company or "").strip().lower() == comp.lower()
+            and (row.role or "").strip().lower() == role.lower()
         )
-    )
+
+    # The session runs with autoflush off, so a row staged earlier in this same run is not
+    # query-visible. Without this check two mails for one pair in one pass both insert and the
+    # UNIQUE key aborts the whole run at commit (seen live 2026-11-26).
+    for staged in db.new:
+        if isinstance(staged, PendingEmailApplication) and _same_pair(staged):
+            return _bump(staged)
+
+    # The unique key is (company, role) whatever the state, so an already-triaged row must be
+    # looked up too: filtering on state="pending" meant a second mail for an accepted/ignored
+    # pair hit the same constraint.
+    pending = _find_staged_card(db, comp, role)
+    if pending and pending.state != "pending":
+        # Already accepted (tracked) or ignored by the operator: never re-queue the same pair.
+        return False
+    if pending:
+        return _bump(pending)
+    try:
+        # A savepoint keeps the run alive if another session staged the same (company, role)
+        # between our lookup and this insert — two overlapping syncs are exactly how that
+        # happened live, and the duplicate must not roll back the whole run.
+        with db.begin_nested():
+            db.add(
+                PendingEmailApplication(
+                    company=comp,
+                    domain=(ev.get("domain") or "").strip(),
+                    role=role,
+                    event_type=ev.get("event_type") or "application_received",
+                    confidence=float(ev.get("confidence", 0.0) or 0.0),
+                    first_seen=now_utc,
+                    last_seen=now_utc,
+                    email_count=1,
+                    state="pending",
+                    snippet=(ev.get("snippet") or "")[:SNIPPET_CHARS],
+                    message_id=ev.get("message_id") or None,
+                    thread_id=ev.get("thread_id") or None,
+                )
+            )
+            db.flush()
+    except IntegrityError:
+        logger.info(
+            "Review card for '%s' / '%s' was staged by another run; keeping the existing one.",
+            comp, role,
+        )
+        return False
     return True
 
 
@@ -5570,14 +5626,16 @@ def _execute_external_sync(
         email_events = []
         used_api = False
         api_error = None
+        api_busy = False
         fallback_error = None
+        gmail_state: Dict[str, Any] = {}
         # API-first when connected; otherwise restricted browser fallback.
         if is_gmail_configured():
             api_stats: Dict[str, Any] = {}
             try:
-                from backend.gmail_client import run_gmail_sync
+                from backend.gmail_client import GmailSyncBusy, run_gmail_sync
 
-                email_events = run_gmail_sync(db, stats=api_stats)
+                email_events = run_gmail_sync(db, stats=api_stats, state_out=gmail_state)
                 used_api = True
                 # A *first* alert pass that matches nothing means the query or the granted
                 # scope is wrong — not that the mailbox is quiet — so fall back once.
@@ -5587,13 +5645,17 @@ def _execute_external_sync(
                 ):
                     api_error = "Gmail API matched no alert mail on a first run"
                     used_api = False
+            except GmailSyncBusy as busy_err:
+                api_busy = True
+                api_error = str(busy_err)
+                logger.info(f"Gmail API sync skipped: {busy_err}")
             except Exception as api_err:
                 api_error = str(api_err)
                 logger.warning(
                     f"Gmail API path failed, using browser fallback: {api_err}"
                 )
 
-        if not used_api:
+        if not used_api and not api_busy:
             details.append(
                 "Gmail API not connected; using restricted browser fallback."
                 if not api_error
@@ -5625,9 +5687,22 @@ def _execute_external_sync(
             details.append(
                 f"Gmail opportunity tracked: '{opp['title']}' at {opp['company']}."
             )
+        if used_api:
+            # Commit this stage, then advance the cursor: a later stage failing must not leave a
+            # cursor pointing past messages whose dedup marks were rolled back.
+            db.commit()
+            if gmail_state:
+                from backend.gmail_client import save_sync_state
+
+                save_sync_state(gmail_state)
 
         # Honest channel outcome: "0 emails" is only meaningful when the API path ran.
-        if used_api:
+        if api_busy:
+            channel_status.record(
+                outcomes, "gmail", channel_status.OK,
+                "a Gmail sync was already running; this trigger was skipped",
+            )
+        elif used_api:
             channel_status.record(
                 outcomes, "gmail", channel_status.OK, f"{emails_checked} message(s) matched"
             )

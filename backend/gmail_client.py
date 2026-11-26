@@ -14,7 +14,10 @@ import json
 import logging
 import math
 import os
+import random
 import re
+import threading
+import time
 import secrets
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -303,8 +306,41 @@ def build_service(client_id: str, client_secret: str, refresh_token: str):
         raise
 
 
+
+def _is_quota_error(exc: Exception) -> bool:
+    """True for the transient per-minute quota rejection, not for a permission/quota-limit error.
+
+    Gmail returns 403 with ``reason: rateLimitExceeded`` (or 429) when the per-user per-minute
+    budget is spent; retrying after a pause succeeds. ``dailyLimitExceeded`` is a real ceiling and
+    is left to fail.
+    """
+    text = str(exc).lower()
+    if "dailylimitexceeded" in text or "quotaexceeded" in text and "per user" not in text:
+        return False
+    return any(marker in text for marker in ("ratelimitexceeded", "userratelimitexceeded",
+                                              "429", "too many requests"))
+
+def _execute_api(request, retries: int = 3):
+    """Executes a Google API request, retrying the transient per-minute quota rejection.
+
+    One run can spend the per-user budget (6,000 units/minute; a metadata ``get`` is 20). Without
+    this, the first 403 aborted the whole pass; the library's own retry path never engages because
+    ``execute()`` defaults to ``num_retries=0``.
+    """
+    backoff = float(os.environ.get("GMAIL_QUOTA_BACKOFF_SECONDS", "20"))
+    for attempt in range(retries + 1):
+        try:
+            return request.execute()
+        except Exception as exc:  # noqa: BLE001 - re-raised unless it is the quota rejection
+            if attempt >= retries or not _is_quota_error(exc):
+                raise
+            delay = backoff * (2 ** attempt) + random.uniform(0, 1)
+            logger.warning(f"Gmail quota rejection; retrying in {delay:.1f}s "
+                           f"(attempt {attempt + 1}/{retries}).")
+            time.sleep(delay)
+
 def get_profile_email(service) -> str:
-    profile = service.users().getProfile(userId="me").execute()
+    profile = _execute_api(service.users().getProfile(userId="me"))
     return profile.get("emailAddress", "")
 
 
@@ -314,10 +350,10 @@ def list_message_ids(service, query: str = GMAIL_QUERY, max_results: int = PAGE_
     ids: List[str] = []
     token: Optional[str] = None
     for _ in range(max(1, max_pages)):
-        resp = service.users().messages().list(
+        resp = _execute_api(service.users().messages().list(
             userId="me", q=query, maxResults=max_results, pageToken=token,
             fields="messages/id,nextPageToken",
-        ).execute()
+        ))
         ids.extend(m.get("id") for m in (resp.get("messages") or []) if m.get("id"))
         token = resp.get("nextPageToken")
         if not token:
@@ -327,11 +363,11 @@ def list_message_ids(service, query: str = GMAIL_QUERY, max_results: int = PAGE_
 
 def fetch_message_metadata(service, message_id: str) -> Dict[str, str]:
     """Fetches only headers + snippet (metadata format) for a message."""
-    msg = service.users().messages().get(
+    msg = _execute_api(service.users().messages().get(
         userId="me", id=message_id, format="metadata",
         metadataHeaders=["From", "Subject", "Date"],
         fields="id,threadId,snippet,payload/headers",
-    ).execute()
+    ))
     headers = {h.get("name", "").lower(): h.get("value", "")
                for h in (msg.get("payload", {}) or {}).get("headers", [])}
     return {
@@ -400,9 +436,9 @@ def fetch_message_body(service, message_id: str, max_chars: int = 6000) -> str:
     Used only for opportunity-classified mail (issue #82) so a recruiter's JD can be scored
     against the resume. Bounded to ``max_chars`` and never stores raw HTML.
     """
-    msg = service.users().messages().get(
+    msg = _execute_api(service.users().messages().get(
         userId="me", id=message_id, format="full", fields="payload",
-    ).execute()
+    ))
     text = _extract_payload_text(msg.get("payload", {}) or {})
     # Collapse the trailing quoted reply history / signature clutter where cheaply possible.
     text = re.split(r"(?i)\n(?:on .{0,120}wrote:|-----original message-----|from:\s)", text)[0]
@@ -429,7 +465,33 @@ def _thread_is_linked(db, thread_id: str) -> bool:
         return False
 
 
-def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+
+# One sync at a time. Two overlapping runs each spend the per-user quota and each stage the same
+# review cards, so the second one fails at commit and doubles the API cost.
+_SYNC_GATE = threading.Lock()
+
+
+class GmailSyncBusy(RuntimeError):
+    """Raised when a Gmail sync is already running; the caller should skip, not fail."""
+
+
+def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
+                   state_out: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Runs one Gmail sync, or raises :class:`GmailSyncBusy` if one is already in flight.
+
+    The body lives in ``_run_gmail_sync``; this wrapper only owns the single-flight gate so two
+    triggers (the sync-all stage and the background task) cannot overlap.
+    """
+    if not _SYNC_GATE.acquire(blocking=False):
+        raise GmailSyncBusy("A Gmail sync is already running; this run was skipped.")
+    try:
+        return _run_gmail_sync(db, stats=stats, state_out=state_out)
+    finally:
+        _SYNC_GATE.release()
+
+
+def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
+                    state_out: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
     Runs the opt-in Gmail API sync in two passes (status/outreach, then alert digests).
     Returns classified application events (interview/rejection/application_received plus
@@ -439,6 +501,12 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
     ``stats`` (optional) is filled with ``messages_matched`` / ``new_processed`` (and the
     per-pass counts) so the caller can persist an honest operation record instead of
     guessing from the event count.
+
+    ``state_out`` (optional) receives the advanced per-pass cursors. This function never writes
+    the sync-state file itself: the caller persists it **after** its own ``db.commit()``. Writing
+    the cursor before the commit meant an aborted run (a quota 403 in the second pass) rolled back
+    its ``ProcessedEmail`` marks but kept the advanced ``after:`` date, so those messages fell
+    outside every later window and were lost.
     """
     from backend.config import get_gmail_settings
     from backend.database import ProcessedEmail
@@ -458,10 +526,11 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
 
     events: List[Dict[str, Any]] = []
     new_count = 0
+    unattributed = 0
     seen_ids: set = set()
 
     def process(mid: str) -> None:
-        nonlocal new_count
+        nonlocal new_count, unattributed
         # A message can match both passes; pending rows are not query-visible with
         # autoflush off, so dedupe within the run as well as against ProcessedEmail.
         if mid in seen_ids:
@@ -563,6 +632,15 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
                     "thread_id": meta.get("thread_id") or "",
                 })
                 processed = True
+        if not processed and _STATUS_SUBJECT_CUE_RE.search(meta["subject"] or ""):
+            # Silence here is how a real interview invitation disappears: record why.
+            unattributed += 1
+            reason = ("no-company" if classification in STATUS_EVENT_TYPES
+                      else "classified-general")
+            logger.info(
+                "Gmail status mail produced no event (%s): '%s'",
+                reason, (meta["subject"] or "")[:60],
+            )
         if processed:
             db.add(ProcessedEmail(message_id=mid))
             new_count += 1
@@ -572,40 +650,47 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
     alerts_had_watermark = bool((state.get("alerts") or {}).get("after"))
     matched = 0
     per_pass: Dict[str, int] = {}
-    for pass_name, query, cap in (
-        ("status", build_status_query((state.get("status") or {}).get("after")), STATUS_MAX_MESSAGES),
-        ("alerts", build_alert_query((state.get("alerts") or {}).get("after")), ALERT_MAX_MESSAGES),
-    ):
-        ids = list_message_ids_for(service, query, cap)
-        per_pass[pass_name] = len(ids)
-        matched += len(ids)
-        for mid in ids:
-            process(mid)
-        # Advance the watermark only for a pass that ran to completion. A failure above raises
-        # before this point; a pass that hit its cap has not seen the rest of the window, so
-        # advancing would skip everything older than today permanently.
-        if len(ids) >= cap:
-            logger.warning(
-                f"Gmail {pass_name} pass hit its cap ({cap}); keeping the previous watermark so "
-                "the remainder of the window is read next run."
-            )
-            truncated_passes.append(pass_name)
-            continue
-        now = datetime.now(timezone.utc)
-        state[pass_name] = {"after": now.date().isoformat(), "synced_at": now.isoformat()}
-        save_sync_state(state)
-
-    db.flush()
-    if stats is not None:
-        stats["messages_matched"] = matched
-        stats["new_processed"] = new_count
-        stats["status_messages_matched"] = per_pass.get("status", 0)
-        stats["alert_messages_matched"] = per_pass.get("alerts", 0)
-        # A first run that matches no alert mail means the query/scope is wrong, not that
-        # the mailbox is quiet: the caller uses this to decide on the browser fallback.
-        stats["alerts_had_watermark"] = alerts_had_watermark
-        # Passes that hit their cap: the caller can tell a complete window from a partial one.
-        stats["truncated_passes"] = truncated_passes
+    try:
+        for pass_name, query, cap in (
+            ("status", build_status_query((state.get("status") or {}).get("after")), STATUS_MAX_MESSAGES),
+            ("alerts", build_alert_query((state.get("alerts") or {}).get("after")), ALERT_MAX_MESSAGES),
+        ):
+            ids = list_message_ids_for(service, query, cap)
+            per_pass[pass_name] = len(ids)
+            matched += len(ids)
+            for mid in ids:
+                process(mid)
+            # Advance the cursor only for a pass that ran to completion; a pass that hit its cap
+            # has not seen the rest of the window, so advancing would skip it permanently.
+            if len(ids) >= cap:
+                logger.warning(
+                    f"Gmail {pass_name} pass hit its cap ({cap}); keeping the previous cursor so "
+                    "the remainder of the window is read next run."
+                )
+                truncated_passes.append(pass_name)
+                continue
+            now = datetime.now(timezone.utc)
+            state[pass_name] = {"after": now.date().isoformat(), "synced_at": now.isoformat()}
+        db.flush()
+    finally:
+        # The counts are the run's record even when a later pass fails, so "0 messages matched"
+        # can never again describe a run that read hundreds.
+        if stats is not None:
+            stats["messages_matched"] = matched
+            stats["new_processed"] = new_count
+            stats["status_messages_matched"] = per_pass.get("status", 0)
+            stats["alert_messages_matched"] = per_pass.get("alerts", 0)
+            # A first run that matches no alert mail means the query/scope is wrong, not that
+            # the mailbox is quiet: the caller uses this to decide on the browser fallback.
+            stats["alerts_had_watermark"] = alerts_had_watermark
+            # Passes that hit their cap: the caller can tell a complete window from a partial one.
+            stats["truncated_passes"] = truncated_passes
+            stats["unattributed"] = unattributed
+    if state_out is not None:
+        # Reached only when every pass ran to completion; a raise above leaves it untouched so
+        # the caller persists nothing.
+        state_out.clear()
+        state_out.update(state)
     logger.info(
         f"Gmail API sync: {matched} messages matched "
         f"({per_pass.get('status', 0)} status/outreach, {per_pass.get('alerts', 0)} alerts), "

@@ -193,7 +193,7 @@ def test_external_sync_records_success_when_api_path_runs(db_session):
 
     _enable_gmail(db_session)
 
-    def _fake_sync(db, stats=None):
+    def _fake_sync(db, stats=None, state_out=None):
         if stats is not None:
             stats.update({
                 "messages_matched": 1,
@@ -248,7 +248,7 @@ def test_gmail_sync_persists_an_operation_log(db_session):
         "domain": "globex.com", "confidence": 0.9,
     }]
 
-    def _fake_sync(db, stats=None):
+    def _fake_sync(db, stats=None, state_out=None):
         if stats is not None:
             stats.update({"messages_matched": 4, "new_processed": 2})
         return events
@@ -276,7 +276,7 @@ def test_gmail_sync_zero_classified_events_is_degraded(db_session):
     import json as _json
     from backend.main import _execute_gmail_sync
 
-    def _fake_sync(db, stats=None):
+    def _fake_sync(db, stats=None, state_out=None):
         if stats is not None:
             stats.update({"messages_matched": 6, "new_processed": 0})
         return []
@@ -300,7 +300,7 @@ def test_gmail_sync_failure_is_recorded_as_failed(db_session):
     """An exception must leave a Failed row, not only a toast."""
     from backend.main import _execute_gmail_sync
 
-    def _boom(db, stats=None):
+    def _boom(db, stats=None, state_out=None):
         raise RuntimeError("token revoked")
 
     with patch("backend.main.gmail_client.run_gmail_sync", _boom):

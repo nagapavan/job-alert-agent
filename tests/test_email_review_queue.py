@@ -806,3 +806,81 @@ def test_screening_email_on_a_never_applied_row_marks_it_applied(db_session):
 
     db_session.expire_all()
     assert db_session.get(Job, job.id).status == "Applied"
+
+
+def test_staging_after_the_pair_was_triaged_does_not_raise(db_session):
+    """A second mail for an accepted/ignored (company, role) must not hit the UNIQUE key.
+
+    The staging lookup used to filter on state="pending", so once the operator accepted or
+    ignored a card the next mail for the same pair violated uq_pending_email_company_role and
+    aborted the whole sync run.
+    """
+    from backend.database import PendingEmailApplication
+    from backend.main import _stage_email_application
+
+    db_session.add(PendingEmailApplication(
+        company="Acme", role="Staff Engineer", event_type="interview", confidence=0.9,
+        state="accepted",
+    ))
+    db_session.commit()
+
+    staged = _stage_email_application(db_session, {
+        "company": "Acme", "domain": "acme.com", "role": "Staff Engineer",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Interview confirmation", "snippet": "Schedule a time",
+    })
+    db_session.commit()
+
+    assert staged is False
+    assert db_session.query(PendingEmailApplication).count() == 1
+
+
+def test_staging_two_mails_for_one_pair_in_a_single_run(db_session):
+    """Two mails for the same (company, role) in one pass must stage once, not abort the run.
+
+    The session runs with autoflush off, so the first staged row is not query-visible; the
+    second insert used to violate uq_pending_email_company_role and roll the whole sync back.
+    """
+    from backend.database import PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+
+    db_session.autoflush = False
+    event = {
+        "company": "Acme", "domain": "greenhouse.io", "role": "Staff Engineer",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Interview confirmation", "snippet": "Schedule a time",
+    }
+    _apply_email_events_to_db(db_session, [dict(event), dict(event)])
+    db_session.commit()
+
+    rows = db_session.query(PendingEmailApplication).all()
+    assert len(rows) == 1
+    assert rows[0].email_count == 2
+
+
+def test_staging_survives_a_concurrent_duplicate_insert(db_session):
+    """A duplicate staged by another session must not abort the run.
+
+    The lookup is forced to miss (as it would if the other session's row were still uncommitted),
+    so the insert hits the UNIQUE key; the savepoint must absorb it and leave the session usable.
+    """
+    from backend.database import PendingEmailApplication
+    from backend import main as app
+
+    event = {
+        "company": "Acme", "domain": "acme.com", "role": "Staff Engineer",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Interview confirmation", "snippet": "Schedule a time",
+    }
+    assert app._stage_email_application(db_session, event) is True
+    db_session.flush()  # the row now exists, exactly as the other session would have written it
+
+    original = app._find_staged_card
+    app._find_staged_card = lambda *_args, **_kwargs: None  # simulate the race window
+    try:
+        assert app._stage_email_application(db_session, event) is False
+    finally:
+        app._find_staged_card = original
+
+    db_session.commit()
+    assert db_session.query(PendingEmailApplication).count() == 1

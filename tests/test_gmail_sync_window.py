@@ -133,10 +133,12 @@ def test_a_capped_pass_does_not_advance_the_watermark(
     )
 
     stats = {}
-    gmail_client.run_gmail_sync(db_session, stats=stats)
+    state_out: dict = {}
+    gmail_client.run_gmail_sync(db_session, stats=stats, state_out=state_out)
 
     assert stats["truncated_passes"] == ["status"]
-    assert "status" not in gmail_client.load_sync_state()
+    assert "status" not in state_out
+    assert gmail_client.load_sync_state() == {}
 
 
 @patch("backend.scraper.extract_company_and_role_from_email_header")
@@ -153,7 +155,12 @@ def test_a_complete_pass_advances_the_watermark(
     )
 
     stats = {}
-    gmail_client.run_gmail_sync(db_session, stats=stats)
+    state_out: dict = {}
+    gmail_client.run_gmail_sync(db_session, stats=stats, state_out=state_out)
 
     assert stats["truncated_passes"] == []
+    # The caller persists after its own commit; the sync itself never writes the file.
+    assert gmail_client.load_sync_state() == {}
+    assert state_out["status"]["after"]
+    gmail_client.save_sync_state(state_out)
     assert gmail_client.load_sync_state()["status"]["after"]

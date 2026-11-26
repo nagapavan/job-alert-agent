@@ -1142,7 +1142,7 @@ def test_external_sync_operation_log_carries_structured_changes(db_session, monk
     monkeypatch.setattr("backend.main.is_gmail_configured", lambda: True)
     monkeypatch.setattr("backend.main.is_feature_enabled", lambda db, flag: True)
 
-    def _fake_sync(db, stats=None):
+    def _fake_sync(db, stats=None, state_out=None):
         if stats is not None:
             stats.update({
                 "messages_matched": 1,
