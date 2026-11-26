@@ -1042,3 +1042,20 @@ def test_portal_info_no_longer_invents_a_domain():
     info = extract_portal_info_from_job_url("not a url", "Acme Technologies")
 
     assert not info or not info.get("domain")
+
+
+def test_invitation_subject_keeps_the_role_and_drops_the_greeting():
+    """`<type> Invite - <Employer> - <Role>-<City> - Hi <Name> …` is a common recruiter shape.
+
+    The greeting used to be captured as part of the title, so the title-overlap match failed and
+    the interview was staged instead of applied.
+    """
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Interview Invite - Acme - Principal Software Architect-Hyderabad - Hi Ada We are pleased",
+        "",
+        "Recruiter <recruiter@acme.com>",
+    )
+    assert extracted["role"] == "Principal Software Architect"
+    assert extracted["location"] == "Hyderabad"

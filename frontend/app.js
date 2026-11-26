@@ -4466,6 +4466,14 @@ function renderEmailReviewBanner() {
 
     const row = (item) => {
         const domainLabel = item.domain || item.company;
+        const candidates = item.candidate_jobs || [];
+        // A mail whose subject names no role still belongs to an application the tracker already
+        // has; let the operator pick it instead of minting a second row.
+        const picker = candidates.length ? `
+                    <select id="email-review-target-${item.id}" class="filter-select" title="Attach this email to an existing application">
+                        <option value="">Create a new row</option>
+                        ${candidates.map(j => `<option value="${j.id}">${escapeHTML(j.title)} (${escapeHTML(j.status)})</option>`).join("")}
+                    </select>` : "";
         return `
             <div class="email-review-row">
                 <span class="sync-banner-icon">📥</span>
@@ -4474,7 +4482,7 @@ function renderEmailReviewBanner() {
                     (${escapeHTML(item.event_type)}) — tracked application from an email awaiting
                     your decision
                 </span>
-                <span class="sync-banner-actions">
+                <span class="sync-banner-actions">${picker}
                     <button class="btn btn-sm btn-primary" onclick="emailReviewAccept(${item.id})">Track application</button>
                     <button class="btn btn-sm btn-outline" onclick="emailReviewIgnore(${item.id})">Ignore</button>
                     <button class="btn btn-sm btn-outline" onclick="emailReviewIgnoreDomain(${item.id})" title="Never show from ${escapeHTML(domainLabel)}">Ignore ${escapeHTML(domainLabel)}</button>
@@ -4504,7 +4512,9 @@ function toggleEmailReview() {
 
 async function emailReviewAccept(id) {
     try {
-        const res = await fetch(`${API_BASE}/api/email/applications/pending/${id}/accept`, { method: "POST" });
+        const picker = document.getElementById(`email-review-target-${id}`);
+        const jobId = picker && picker.value ? `?job_id=${encodeURIComponent(picker.value)}` : "";
+        const res = await fetch(`${API_BASE}/api/email/applications/pending/${id}/accept${jobId}`, { method: "POST" });
         const data = await res.json();
         if (data.ok) {
             showToast("✅ Application tracked.");

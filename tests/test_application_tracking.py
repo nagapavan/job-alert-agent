@@ -1112,7 +1112,7 @@ def test_external_sync_log_names_each_status_change(db_session):
     assert change["from"] == "Shortlisted"
     # A scheduling email proves an application, not an interview for this requisition
     # (2026-11-16: rows the operator never applied to were reaching the Interview stage).
-    assert change["to"] == "Applied"
+    assert change["to"] == "Interview"
     assert "Interview invitation" in change["subject"]
 
 

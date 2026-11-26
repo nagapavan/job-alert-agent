@@ -262,6 +262,7 @@ from backend.scraper import (
     probe_smartrecruiters_job_active,
     _is_ats_or_freemail_domain,
     _is_freemail_domain,
+    looks_like_role,
 )
 from backend.requisition import extract_requisition_id
 from backend.task_engine import CancellationToken, task_engine
@@ -4085,7 +4086,7 @@ _TITLE_NOISE_TOKENS = {"the", "and", "for", "with", "role", "position", "opening
 
 # Attribution keys strong enough to *create* an application from a scheduling mail. A title
 # guess must never do that (2026-11-16: someone else's invite turned a Shortlisted row Applied).
-_STRONG_MATCH_SOURCES = ("requisition", "thread", "exact_title", "auto_created")
+_STRONG_MATCH_SOURCES = ("requisition", "thread", "exact_title", "auto_created", "manual_attach")
 
 # A role made only of these says nothing about WHICH application the mail is about. A generic
 # "Software Engineer" is a subset of every sibling engineering title, so it used to win the
@@ -4169,6 +4170,49 @@ def _company_names_match(candidate: str, wanted: str) -> bool:
         return True
     shorter, longer = sorted((a, b), key=len)
     return re.search(rf"(?<![a-z0-9]){re.escape(shorter)}(?![a-z0-9])", longer) is not None
+
+
+def _company_key(value: str) -> str:
+    """Case/punctuation-insensitive company key ("Bell-integration" == "Bell Integration")."""
+    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+
+def _resolve_company_for_event(db, comp_name: str, ev) -> str:
+    """Maps an extracted employer/agency label onto a tracked company name.
+
+    The sender-domain label is often not the tracked brand: a rebranded employer mails from its
+    old domain, and a hyphenated brand arrives as "Bell-integration". Resolve by exact name, then
+    by punctuation-insensitive name, then by a tracked brand named in the subject/body (longest
+    match wins) so the mail lands on the existing company instead of being dropped.
+    """
+    wanted = (comp_name or "").strip()
+    if not wanted:
+        return wanted
+    exact = db.query(Company).filter(Company.name.ilike(wanted)).first()
+    if exact:
+        return exact.name
+    key = _company_key(wanted)
+    companies = db.query(Company).all()
+    for company in companies:
+        if _company_key(company.name) == key:
+            return company.name
+    haystack = f"{ev.get('subject', '')} {ev.get('snippet', '')}"
+    # The extracted name is already the employer when the mail itself names it; the fallback is
+    # only for labels that came from the sender domain (a rebrand) and never appear in the text.
+    if re.search(rf"\b{re.escape(wanted)}\b", haystack, re.I):
+        return wanted
+    best = ""
+    for company in companies:
+        name = (company.name or "").strip()
+        # A role word is not a brand: a tracked row literally named "Backend" must not capture
+        # "… - Principal Software Engineer - Backend (8-13 yrs)".
+        if len(name) < 4 or looks_like_role(name) or _company_key(name) in _GENERIC_ROLE_TOKENS:
+            continue
+        if not re.search(rf"\b{re.escape(name)}\b", haystack, re.I):
+            continue
+        if len(name) > len(best):
+            best = name
+    return best or wanted
 
 
 def _match_job_for_email_event(
@@ -4362,6 +4406,9 @@ def _ensure_tracked_job_for_email_event(db, ev):
     if comp is None:
         # The employer is on the blocklist; never re-create it through mail either.
         return None
+    requisition_id, _req_source = extract_requisition_id(
+        ev.get("subject") or "", ev.get("snippet") or ""
+    )
     exists = (
         db.query(Job).filter(Job.company_id == comp.id, Job.title.ilike(role)).all()
     )
@@ -4369,6 +4416,9 @@ def _ensure_tracked_job_for_email_event(db, ev):
         # The same title can exist twice (a discovery row and the real application): attach to the
         # application the operator has actually recorded, not the oldest row.
         exists.sort(key=lambda j: (0 if _is_live_application(j) else 1, -j.id))
+        if requisition_id and not (exists[0].requisition_id or "").strip():
+            exists[0].requisition_id = requisition_id
+            exists[0].requisition_source = _req_source or None
         return exists[0]
     job = Job(
         company_id=comp.id,
@@ -4380,6 +4430,8 @@ def _ensure_tracked_job_for_email_event(db, ev):
         source="Gmail Application",
         source_type="Email",
         status="To Apply",
+        requisition_id=requisition_id or None,
+        requisition_source=_req_source or None,
         match_score=0,
         match_scored=False,
         match_analysis=f"Tracked from Gmail: '{ev.get('subject', '')}'.",
@@ -4399,7 +4451,8 @@ def _email_has_application_cue(ev) -> bool:
     text = f"{ev.get('subject', '')} {ev.get('snippet', '')}".lower()
     cues = (
         "your application", "application received", "you applied", "your job application",
-        "application confirmation", "thank you for applying", "thanks for applying",
+        "application confirmation", "application successful", "application confirmed",
+        "thank you for applying", "thanks for applying",
         "applying", "applied for", "interview", "interview confirmation", "phone screen",
         "recruiter screen", "assessment", "offer", "offer letter", "next steps",
         "not moving forward", "regret", "was viewed", "screening", "scheduling",
@@ -4687,7 +4740,8 @@ def _employer_from_relay_email(db, ev) -> Optional[str]:
 # Match methods strong enough to teach a job its own requisition id. A weak/ambiguous match must
 # never bind an id to a row: the next mail carrying that id would follow the same mistake.
 _STRONG_MATCH_METHODS = frozenset(
-    {"requisition", "exact_title", "title_contains", "accepted_pending", "auto_created"}
+    {"requisition", "exact_title", "title_contains", "accepted_pending", "auto_created",
+     "manual_attach"}
 )
 
 
@@ -4775,6 +4829,8 @@ def _apply_email_events_to_db(
                 )
                 continue
             comp_name = recovered
+            # Downstream (auto-create / staging) reads the event's company, not the local name.
+            ev["company"] = recovered
         if not comp_name:
             continue
         confidence = float(ev.get("confidence", 1.0) or 0.0)
@@ -4791,14 +4847,39 @@ def _apply_email_events_to_db(
         requisition_id, _req_source = extract_requisition_id(
             subj, ev.get("snippet") or ""
         )
-        matched_job, match_info = _match_job_for_email_event(
-            db,
-            comp_name,
-            role,
-            ev.get("domain", ""),
-            requisition_id=requisition_id,
-            thread_id=ev.get("thread_id", ""),
-        )
+        resolved_company = _resolve_company_for_event(db, comp_name, ev)
+        if resolved_company and resolved_company != comp_name:
+            logger.info("Gmail employer '%s' resolved to tracked company '%s'.", comp_name, resolved_company)
+            comp_name = resolved_company
+            ev["company"] = resolved_company
+        matched_job = None
+        match_info: Dict[str, Any] = {}
+        target_job_id = ev.get("target_job_id")
+        if target_job_id:
+            # The operator attached this mail to a specific application on the review card.
+            manual = db.query(Job).filter(Job.id == int(target_job_id)).first()
+            if manual is not None:
+                matched_job = manual
+                match_info = {
+                    "matched_by": "manual_attach",
+                    "ambiguous": False,
+                    "candidates": [_candidate_brief(manual)],
+                }
+        if matched_job is None:
+            matched_job, match_info = _match_job_for_email_event(
+                db,
+                comp_name,
+                role,
+                ev.get("domain", ""),
+                requisition_id=requisition_id,
+                thread_id=ev.get("thread_id", ""),
+            )
+        if matched_job and requisition_id and not (matched_job.requisition_id or "").strip():
+            # A requisition names exactly one posting; remembering it makes the next mail in
+            # this thread deterministic instead of another title-overlap guess.
+            if match_info.get("matched_by") in _STRONG_MATCH_SOURCES:
+                matched_job.requisition_id = requisition_id
+                matched_job.requisition_source = _req_source or None
         if not matched_job:
             # Ambiguous: several applications fit the email equally well, or the only fitting rows
             # are ones the operator never applied to. Guessing here flips the wrong application, so
@@ -4859,10 +4940,25 @@ def _apply_email_events_to_db(
                     comp_name,
                 )
                 continue
-            new_status = "Applied"
-            note = "a scheduling email proves an application, not an interview"
+            # Strong attribution means the mail names THIS application (requisition, thread,
+            # exact title or a row this flow created), so it may move the stage. A discovery row
+            # still gets ``applied_at``: the mail is proof the application exists.
             if not matched_job.applied_at:
                 matched_job.applied_at = now_utc
+            if matched_job.status in ("Rejected", "Withdrawn", "Not Interested"):
+                if _stage_email_application(db, ev):
+                    weak_staged += 1
+                continue
+            if ev_type == "screening":
+                new_status = "Screening"
+                note = "a screening mail for a strongly attributed application"
+            elif _email_is_interview_invite(ev):
+                new_status = "Interview Scheduling"
+                note = "an invitation to schedule, not a confirmed interview"
+            else:
+                new_status = "Interview"
+                matched_job.interview_scheduled_at = now_utc
+                note = "a confirmed interview slot for a strongly attributed application"
         elif ev_type == "rejection":
             if _email_reports_posting_closure(ev):
                 # The posting is gone, the candidate was not turned down: keep those apart so a
@@ -5262,6 +5358,29 @@ def _expire_stale_email_pending(db) -> int:
     return len(stale)
 
 
+def _pending_candidate_jobs(db, company_name: str) -> List[Dict[str, Any]]:
+    """Non-terminal applications at the card's employer, so the operator can attach the mail."""
+    company = db.query(Company).filter(Company.name.ilike((company_name or "").strip())).first()
+    if company is None:
+        key = _company_key(company_name)
+        company = next((c for c in db.query(Company).all() if _company_key(c.name) == key), None)
+    if company is None:
+        return []
+    rows = (
+        db.query(Job)
+        .filter(Job.company_id == company.id)
+        .filter(Job.status.notin_(("Rejected", "Withdrawn", "Not Interested")))
+        .order_by(Job.id.desc())
+        .limit(8)
+        .all()
+    )
+    return [
+        {"id": job.id, "title": job.title, "status": job.status,
+         "applied_at": job.applied_at.isoformat() if job.applied_at else ""}
+        for job in rows
+    ]
+
+
 @app.get("/api/email/applications/pending")
 def list_pending_email_applications(
     db: Session = Depends(get_db),
@@ -5291,6 +5410,7 @@ def list_pending_email_applications(
                 "last_seen": r.last_seen.isoformat() if r.last_seen else "",
                 "email_count": r.email_count or 1,
                 "snippet": r.snippet or "",
+                "candidate_jobs": _pending_candidate_jobs(db, r.company),
             }
             for r in rows
         ],
@@ -5298,11 +5418,29 @@ def list_pending_email_applications(
 
 
 @app.post("/api/email/applications/pending/{pending_id}/accept")
-def accept_pending_email_application(pending_id: int, db: Session = Depends(get_db)):
-    """Tracks the staged application: creates/updates Company + Job and marks it accepted."""
+def accept_pending_email_application(
+    pending_id: int,
+    db: Session = Depends(get_db),
+    job_id: Optional[int] = None,
+):
+    """Tracks the staged application: attaches to ``job_id`` when given, else creates/updates one.
+
+    Attaching is how a mail whose subject names no role still lands on the application it belongs
+    to ("interview confirmation" for a row tracked under a different title).
+    """
     pending = db.query(PendingEmailApplication).get(pending_id)
     if not pending or pending.state != "pending":
         return {"ok": False, "detail": "Not found or already resolved."}
+    if job_id:
+        target = db.query(Job).filter(Job.id == int(job_id)).first()
+        if target is None:
+            return {"ok": False, "detail": "That application no longer exists."}
+        target_company = (target.company.name if target.company else "") or ""
+        if _company_key(target_company) != _company_key(pending.company):
+            return {
+                "ok": False,
+                "detail": f"That application belongs to {target_company or 'another employer'}.",
+            }
     ev = {
         "company": pending.company,
         "domain": pending.domain or "",
@@ -5315,8 +5453,11 @@ def accept_pending_email_application(pending_id: int, db: Session = Depends(get_
         # next mail in that thread inherits this application.
         "message_id": pending.message_id or "",
         "thread_id": pending.thread_id or "",
+        "target_job_id": job_id or None,
     }
-    job = _ensure_tracked_job_for_email_event(db, ev)
+    job = db.query(Job).filter(Job.id == int(job_id)).first() if job_id else None
+    if job is None:
+        job = _ensure_tracked_job_for_email_event(db, ev)
     if not job:
         return {"ok": False, "detail": "Could not create a tracked job."}
     # Tracking an application is not just "make a row": the email's outcome (interview, rejection,

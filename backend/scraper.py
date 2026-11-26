@@ -1672,6 +1672,14 @@ _RELAY_INTERVIEW_ROLE_RES = (
 )
 
 
+# Invitation subjects often carry the recruiter's greeting after the role:
+# "Interview Invite - <Employer> - Principal Software Architect-Hyderabad - Hi <Name> We are pleased"
+_GREETING_TAIL_RE = re.compile(
+    r"\s*[-\u2013\u2014]\s*(?:hi|hello|dear|greetings|good\s+(?:morning|afternoon|evening))\b.*$",
+    re.I,
+)
+
+
 def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
     """Resolves a role title from an email, preferring the broad opportunity phrase regex.
 
@@ -1685,7 +1693,7 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
         for pattern in _RELAY_INTERVIEW_ROLE_RES:
             match = pattern.search(subject)
             if match:
-                title = match.group(1).strip().strip(" .,-–—")
+                title = _GREETING_TAIL_RE.sub("", match.group(1).strip().strip(" .,-–—")).strip()
                 # The capture is a sentence fragment unless it actually names a role
                 # ("for your interviews with Microsoft" is not a title).
                 if 3 <= len(title) <= 90 and looks_like_role(title):
@@ -1704,6 +1712,7 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
         qualifier = re.match(r"(\s*[(\-,\/][^:.\n|]{1,50})", source[m.end():])
         if qualifier:
             title = f"{title}{qualifier.group(1).rstrip(' ,')}".strip()
+        title = _GREETING_TAIL_RE.sub("", title).strip()
         return title or None
     for r in _load_role_titles():
         if re.search(r"\b" + re.escape(r) + r"\b", subject, re.IGNORECASE):

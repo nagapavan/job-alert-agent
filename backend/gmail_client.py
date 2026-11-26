@@ -515,6 +515,8 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
         extract_company_and_role_from_email_header,
         parse_google_alerts_digest,
         parse_linkedin_alert_cards,
+        _is_ats_or_freemail_domain,
+        _is_freemail_domain,
         _sender_domain,
     )
 
@@ -559,7 +561,13 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
                 meta["subject"], meta["snippet"], meta["sender"]
             )
             company = extracted.get("company")
-            if company:
+            # A relay hides the employer, so "no company" here is not "not an application":
+            # emit the event and let the relay parser name the employer. Dropping it before
+            # that step is why "Application Successful: <Employer> - …" mails vanished.
+            relay_domain = _sender_domain(meta["sender"])
+            relay_sender = bool(relay_domain) and _is_ats_or_freemail_domain(relay_domain) \
+                and not _is_freemail_domain(relay_domain)
+            if company or relay_sender:
                 events.append({
                     "company": company,
                     "domain": _sender_domain(meta["sender"]),
