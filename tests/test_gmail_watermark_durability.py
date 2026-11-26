@@ -163,3 +163,20 @@ def test_busy_sync_is_recorded_as_skipped(db_session):
     assert result["error"] is None
     assert result["status"] == "success"
     assert "skipped" in result["message"]
+
+
+def test_the_ledger_blocks_before_the_minute_budget_is_spent(monkeypatch):
+    from backend import gmail_client
+
+    monkeypatch.setenv("GMAIL_UNITS_PER_MINUTE", "100")
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(gmail_client.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(gmail_client.time, "sleep", lambda secs: clock.__setitem__("t", clock["t"] + secs))
+    gmail_client._reset_ledger()
+
+    gmail_client._pace(60)
+    gmail_client._pace(40)          # exactly at the budget: recorded immediately
+    started = clock["t"]
+    gmail_client._pace(20)          # over budget -> waits for the rolling window
+
+    assert clock["t"] - started >= 55  # it waited for the first entries to age out

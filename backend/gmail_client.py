@@ -10,6 +10,7 @@ Design principles (see plan §/docs):
 """
 import base64
 import html
+from collections import deque
 import json
 import logging
 import math
@@ -307,6 +308,40 @@ def build_service(client_id: str, client_secret: str, refresh_token: str):
 
 
 
+
+# --- per-user quota pacing ---------------------------------------------------------------
+# Gmail's per-user budget is 6,000 units/minute; a metadata get is 20, a full body 60, a list 5.
+# Retrying at the wall is what produced the 20s/40s/60s ladder, so stay under a budget instead.
+_UNIT_LEDGER: deque = deque()      # (monotonic timestamp, units)
+_LEDGER_LOCK = threading.Lock()
+
+
+def _units_per_minute() -> int:
+    return int(os.environ.get("GMAIL_UNITS_PER_MINUTE", "5000"))
+
+
+def _pace(units: int) -> None:
+    """Blocks until spending ``units`` keeps the rolling minute inside the budget."""
+    budget = _units_per_minute()
+    while True:
+        now = time.monotonic()
+        with _LEDGER_LOCK:
+            while _UNIT_LEDGER and now - _UNIT_LEDGER[0][0] >= 60:
+                _UNIT_LEDGER.popleft()
+            spent = sum(entry[1] for entry in _UNIT_LEDGER)
+            if not _UNIT_LEDGER or spent + units <= budget:
+                _UNIT_LEDGER.append((now, units))
+                return
+            wait = 60 - (now - _UNIT_LEDGER[0][0]) + 0.05
+        time.sleep(max(0.05, min(wait, 5.0)))
+
+
+def _reset_ledger() -> None:
+    """Test helper: forget everything the ledger has spent."""
+    with _LEDGER_LOCK:
+        _UNIT_LEDGER.clear()
+
+
 def _is_quota_error(exc: Exception) -> bool:
     """True for the transient per-minute quota rejection, not for a permission/quota-limit error.
 
@@ -320,7 +355,7 @@ def _is_quota_error(exc: Exception) -> bool:
     return any(marker in text for marker in ("ratelimitexceeded", "userratelimitexceeded",
                                               "429", "too many requests"))
 
-def _execute_api(request, retries: int = 3):
+def _execute_api(request, retries: int = 3, units: int = 20):
     """Executes a Google API request, retrying the transient per-minute quota rejection.
 
     One run can spend the per-user budget (6,000 units/minute; a metadata ``get`` is 20). Without
@@ -329,6 +364,7 @@ def _execute_api(request, retries: int = 3):
     """
     backoff = float(os.environ.get("GMAIL_QUOTA_BACKOFF_SECONDS", "20"))
     for attempt in range(retries + 1):
+        _pace(units)
         try:
             return request.execute()
         except Exception as exc:  # noqa: BLE001 - re-raised unless it is the quota rejection
@@ -340,7 +376,7 @@ def _execute_api(request, retries: int = 3):
             time.sleep(delay)
 
 def get_profile_email(service) -> str:
-    profile = _execute_api(service.users().getProfile(userId="me"))
+    profile = _execute_api(service.users().getProfile(userId="me"), units=1)
     return profile.get("emailAddress", "")
 
 
@@ -353,7 +389,7 @@ def list_message_ids(service, query: str = GMAIL_QUERY, max_results: int = PAGE_
         resp = _execute_api(service.users().messages().list(
             userId="me", q=query, maxResults=max_results, pageToken=token,
             fields="messages/id,nextPageToken",
-        ))
+        ), units=5)
         ids.extend(m.get("id") for m in (resp.get("messages") or []) if m.get("id"))
         token = resp.get("nextPageToken")
         if not token:
@@ -367,7 +403,7 @@ def fetch_message_metadata(service, message_id: str) -> Dict[str, str]:
         userId="me", id=message_id, format="metadata",
         metadataHeaders=["From", "Subject", "Date"],
         fields="id,threadId,snippet,payload/headers",
-    ))
+    ), units=20)
     headers = {h.get("name", "").lower(): h.get("value", "")
                for h in (msg.get("payload", {}) or {}).get("headers", [])}
     return {
@@ -438,7 +474,7 @@ def fetch_message_body(service, message_id: str, max_chars: int = 6000) -> str:
     """
     msg = _execute_api(service.users().messages().get(
         userId="me", id=message_id, format="full", fields="payload",
-    ))
+    ), units=60)
     text = _extract_payload_text(msg.get("payload", {}) or {})
     # Collapse the trailing quoted reply history / signature clutter where cheaply possible.
     text = re.split(r"(?i)\n(?:on .{0,120}wrote:|-----original message-----|from:\s)", text)[0]

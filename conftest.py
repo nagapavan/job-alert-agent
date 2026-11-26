@@ -13,6 +13,8 @@ os.environ.setdefault("JOB_ALERT_AGENT_NO_SCHEDULER", "1")
 os.environ.setdefault(
     "DATABASE_URL", f"sqlite:///{Path(tempfile.mkdtemp(prefix='jaa-test-')) / 'import-time.db'}"
 )
+# The Gmail unit ledger paces real API calls; tests use mocked services, so keep it out of the way.
+os.environ.setdefault("GMAIL_UNITS_PER_MINUTE", "1000000")
 
 # Suppress upstream Starlette/FastAPI TestClient httpx deprecation warning
 warnings.filterwarnings(

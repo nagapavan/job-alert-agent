@@ -4564,7 +4564,9 @@ def _stage_email_application(db, ev) -> bool:
     no application-reference cue (cold outreach, "unable to reach you") queues nothing.
     """
     comp = (ev.get("company") or "").strip()
-    role = (ev.get("role") or "").strip() or "Software Engineer"
+    # "Open Role" is honest about a mail that names no title; "Software Engineer" invented one
+    # and made every role-less mail at one employer collide on the same (company, role) key.
+    role = (ev.get("role") or "").strip() or "Open Role"
     if not comp:
         return False
     domain = (ev.get("domain") or "").strip()
@@ -4702,6 +4704,19 @@ def _employer_from_relay_email(db, ev) -> Optional[str]:
         match = pattern.search(subject)
         if match:
             candidate = _clean_relay_candidate(match.group(1))
+            if candidate and looks_like_role(candidate):
+                # "<Role> - <Employer>" ordering: the captured segment names the role, so walk
+                # the remaining segments for the first that reads as an employer.
+                tail = subject[match.end():]
+                for segment in re.split(r"[-\u2013\u2014|]", tail):
+                    other = _clean_relay_candidate(segment)
+                    if (
+                        other and 2 <= len(other) <= 40
+                        and not looks_like_role(other)
+                        and not _is_aggregator_company(other)
+                    ):
+                        candidate = other
+                        break
             if candidate and len(candidate) <= 40 and not _is_aggregator_company(candidate):
                 return candidate
 

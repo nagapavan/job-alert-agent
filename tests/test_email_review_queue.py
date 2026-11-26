@@ -1048,3 +1048,21 @@ def test_the_queue_offers_the_employers_applications(db_session):
     assert payload["count"] == 1
     candidates = payload["items"][0]["candidate_jobs"]
     assert [c["title"] for c in candidates] == ["Member of Technical Staff, Kernel"]
+
+
+def test_relay_subject_with_the_role_first_resolves_the_employer(db_session):
+    """`Application Successful: <Role> - <Employer>` used to file the application under the role."""
+    from backend.database import PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "", "domain": "hirist.tech",
+        "role": "Tech Lead",
+        "event_type": "application_received", "confidence": 0.65,
+        "subject": "Application Successful: Tech Lead - Globex - Engineering",
+        "snippet": "Application Confirmed", "sender": "hirist.tech <noreply@hirist.tech>",
+    }])
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Globex"
