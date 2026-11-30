@@ -1066,3 +1066,25 @@ def test_relay_subject_with_the_role_first_resolves_the_employer(db_session):
 
     card = db_session.query(PendingEmailApplication).one()
     assert card.company == "Globex"
+
+
+def test_a_prose_receipt_from_the_employer_creates_a_tracked_application(db_session):
+    """An unknown employer domain still tracks: the receipt names both employer and role."""
+    from backend.database import Job
+    from backend.main import _apply_email_events_to_db
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "AcmeReceiptTest", "domain": "acmereceipt.test",
+        "role": "Principal Software Engineer - Data",
+        "event_type": "application_received", "confidence": 0.8,
+        "subject": "Thanks for applying to AcmeReceiptTest! - Thanks for applying to "
+                   "Principal Software Engineer - Data at AcmeReceiptTest",
+        "snippet": "",
+        "sender": "AcmeReceiptTest Hiring Team <careers@acmereceipt.test>",
+    }])
+
+    job = db_session.query(Job).filter(
+        Job.title.like("Principal Software Engineer - Data%")
+    ).first()
+    assert job is not None
+    assert job.status == "Applied"

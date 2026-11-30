@@ -245,7 +245,7 @@ def scan_gmail_for_job_alerts(playwright_instance, headless: bool = True) -> Lis
         search_query = (
             "newer_than:90d "
             "(from:greenhouse.io OR from:lever.co OR from:ashbyhq.com OR from:myworkdayjobs.com "
-            "OR from:workday.com OR from:smartrecruiters.com OR from:workable.com "
+            "OR from:myworkday.com OR from:workday.com OR from:smartrecruiters.com OR from:workable.com "
             "OR from:icims.com OR from:taleo.net OR from:linkedin.com "
             "OR from:googlealerts-noreply@google.com "
             "OR subject:interview OR subject:offer OR subject:\"next steps\" "

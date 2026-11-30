@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from backend.email_shapes import cue_clause, cue_regex
+from backend.email_shapes import EMAIL_CLASSIFIER_VERSION, cue_clause, cue_regex
 
 logger = logging.getLogger("gmail_client")
 
@@ -44,6 +44,9 @@ GMAIL_STATUS_SENDERS = (
     "from:greenhouse.io OR from:lever.co OR from:ashbyhq.com "
     "OR from:myworkdayjobs.com OR from:workday.com OR from:smartrecruiters.com "
     "OR from:workable.com OR from:icims.com OR from:taleo.net "
+    # Workday's own mail domain (tenant addresses are <company>@myworkday.com); the
+    # myworkdayjobs.com host in a body link is not the sender.
+    "OR from:myworkday.com "
     # LinkedIn *message* notifications (recruiter outreach), not the alert digests.
     "OR from:hit-reply@linkedin.com OR from:inmail-hit-reply@linkedin.com "
     "OR from:messages-noreply@linkedin.com OR from:messaging-digest-noreply@linkedin.com "
@@ -138,33 +141,79 @@ def _window_clause(after: Optional[str], window_days: int,
     return clause
 
 
-def _extra_senders_clause() -> str:
-    """Opt-in employer domains (`GMAIL_EXTRA_SENDERS=a.com,b.com`) for status mail."""
+def _extra_senders_clause(extra: Optional[List[str]] = None) -> str:
+    """Extra employer domains: the env list plus the operator's saved settings.
+
+    ``GMAIL_EXTRA_SENDERS`` stays supported for scripted installs; the UI writes the same list
+    into Gmail settings so a fresh install can configure it without environment variables.
+    """
     raw = os.environ.get("GMAIL_EXTRA_SENDERS", "")
     domains = [d.strip() for d in raw.split(",") if d.strip()]
+    for domain in extra or []:
+        domain = domain.strip()
+        if domain and domain not in domains:
+            domains.append(domain)
     return " ".join(f"OR from:{domain}" for domain in domains)
 
 
-def _labels_clause() -> str:
-    """Opt-in Gmail labels (`GMAIL_STATUS_LABELS=Jobs/Alerts,Call invites`) as a source.
+# A user label is the operator's own filing system; one whose name reads as jobs/applications
+# catches confirmations whose sender domain is an unknown employer and whose subject wording no
+# cue recognises. There is no per-company onboarding: the label already exists.
+_JOB_LABEL_RE = re.compile(r"job|application|career|recruit|opportunit", re.I)
+_LABEL_CACHE: Dict[str, Any] = {"at": 0.0, "labels": []}
+LABEL_CACHE_SECONDS = 3600
 
-    Labels are operator-chosen, so this stays empty unless configured; a label catches digests
-    whose subject wording no cue recognises.
+
+def discover_job_labels(service) -> List[str]:
+    """User labels that look like application mail, cached for an hour.
+
+    Read-only and cheap (one ``labels.list``); a failure just means the label source is absent.
+    """
+    now = time.time()
+    if now - float(_LABEL_CACHE.get("at") or 0.0) < LABEL_CACHE_SECONDS:
+        return list(_LABEL_CACHE.get("labels") or [])
+    labels: List[str] = []
+    try:
+        response = service.users().labels().list(userId="me").execute()
+        for item in (response or {}).get("labels", []):
+            name = (item.get("name") or "").strip()
+            if not name or item.get("type") == "system":
+                continue
+            if _JOB_LABEL_RE.search(name):
+                labels.append(name)
+    except Exception as exc:  # noqa: BLE001 - an unavailable label list is not a sync failure
+        logger.debug(f"Gmail label discovery skipped: {exc}")
+        labels = []
+    _LABEL_CACHE.update({"at": now, "labels": labels})
+    return labels
+
+
+def _labels_clause(extra: Optional[List[str]] = None) -> str:
+    """Gmail labels as a source: the opt-in env list plus auto-discovered job labels.
+
+    Labels are operator-chosen; the env list stays empty unless configured, and discovery only
+    contributes names that read as job/application labels.
     """
     raw = os.environ.get("GMAIL_STATUS_LABELS", "")
     labels = [label.strip() for label in raw.split(",") if label.strip()]
+    for label in extra or []:
+        if label.strip() and label.strip() not in labels:
+            labels.append(label.strip())
     return " OR ".join(f'label:"{label}"' if " " in label or "/" in label else f"label:{label}"
                        for label in labels)
 
 
 def build_status_query(after: Optional[str] = None, window_days: int = STATUS_WINDOW_DAYS,
-                       before: Optional[str] = None) -> str:
+                       before: Optional[str] = None,
+                       labels: Optional[List[str]] = None,
+                       extra_senders: Optional[List[str]] = None) -> str:
     """Narrow query for application status mail and recruiter outreach."""
     window = _window_clause(after, window_days, before)
-    sources = f"{GMAIL_STATUS_SENDERS} {GMAIL_STATUS_SUBJECT_CUES} {_extra_senders_clause()}".strip()
-    labels = _labels_clause()
-    if labels:
-        sources = f"({sources}) OR {labels}"
+    sources = (f"{GMAIL_STATUS_SENDERS} {GMAIL_STATUS_SUBJECT_CUES} "
+               f"{_extra_senders_clause(extra_senders)}").strip()
+    label_clause = _labels_clause(labels)
+    if label_clause:
+        sources = f"({sources}) OR {label_clause}"
     return f"{window} ({sources}) {GMAIL_STATUS_EXCLUDES}"
 
 
@@ -609,7 +658,8 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
         if mid in seen_ids:
             return
         seen_ids.add(mid)
-        if db.query(ProcessedEmail).filter(ProcessedEmail.message_id == mid).first():
+        seen = db.query(ProcessedEmail).filter(ProcessedEmail.message_id == mid).first()
+        if seen is not None and int(seen.classifier_version or 0) >= EMAIL_CLASSIFIER_VERSION:
             return
         meta = fetch_message_metadata(service, mid)
         cls = classify_email(meta["subject"], meta["snippet"], meta["sender"])
@@ -721,7 +771,14 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
                 reason, (meta["subject"] or "")[:60],
             )
         if processed:
-            db.add(ProcessedEmail(message_id=mid))
+            if seen is not None:
+                # A message decided by an older vocabulary was re-read and still produced an
+                # event; stamp it so the next run dedupes it again.
+                seen.classifier_version = EMAIL_CLASSIFIER_VERSION
+            else:
+                db.add(ProcessedEmail(
+                    message_id=mid, classifier_version=EMAIL_CLASSIFIER_VERSION
+                ))
             new_count += 1
 
     state = load_sync_state()
@@ -731,6 +788,13 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
     per_pass: Dict[str, int] = {}
     backfill_passes: Dict[str, bool] = {}
     today = datetime.now(timezone.utc).date()
+    # The operator's own job/application labels, if any: a sender domain the allowlist cannot
+    # know (an unknown employer) still reaches the classifier.
+    configured_labels = [label.strip() for label in
+                         (settings.get("status_labels") or "").split(",") if label.strip()]
+    job_labels = list(dict.fromkeys(discover_job_labels(service) + configured_labels))
+    extra_senders = [domain.strip() for domain in
+                     (settings.get("extra_senders") or "").split(",") if domain.strip()]
 
     def _window(pass_name: str, window_days: int) -> Dict[str, Any]:
         """Resolves this pass's window: a backfill slice, or the steady-state watermark.
@@ -762,7 +826,11 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
         ):
             window = _window(pass_name, window_days)
             backfill_passes[pass_name] = bool(window["backfill"])
-            query = build(window["after"], window_days=window_days, before=window["before"])
+            kwargs: Dict[str, Any] = {"window_days": window_days, "before": window["before"]}
+            if pass_name == "status":
+                kwargs["labels"] = job_labels
+                kwargs["extra_senders"] = extra_senders
+            query = build(window["after"], **kwargs)
             ids = list_message_ids_for(service, query, cap)
             per_pass[pass_name] = len(ids)
             matched += len(ids)
@@ -848,4 +916,7 @@ def get_status() -> Dict[str, Any]:
         ),
         "scopes": GMAIL_SCOPES,
         "redirect_uri": GMAIL_REDIRECT_URI,
+        # User-configured sources (non-secret): shown in Settings → Gmail.
+        "status_labels": s["status_labels"] or "",
+        "extra_senders": s["extra_senders"] or "",
     }

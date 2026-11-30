@@ -1037,6 +1037,10 @@ from backend import gmail_client
 class GmailCredentialsIn(BaseModel):
     client_id: Optional[str] = None
     client_secret: Optional[str] = None
+    # Discovery sources, not credentials: Gmail labels and extra sender domains. Saved from the
+    # same panel so a fresh install never needs environment variables.
+    status_labels: Optional[str] = None
+    extra_senders: Optional[str] = None
 
 
 class GmailSyncResponse(BaseModel):
@@ -1071,9 +1075,18 @@ def gmail_save_credentials(payload: GmailCredentialsIn):
                 "Google Cloud → Credentials (it starts with 'GOCSPX-')."
             ),
         )
+    def _clean_list(value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return ", ".join(dict.fromkeys(
+            part.strip() for part in value.split(",") if part.strip()
+        ))
+
     save_gmail_settings(
         client_id=client_id or None,
         client_secret=client_secret or None,
+        status_labels=_clean_list(payload.status_labels),
+        extra_senders=_clean_list(payload.extra_senders),
     )
     return gmail_client.get_status()
 
@@ -4437,9 +4450,18 @@ def _ensure_tracked_job_for_email_event(db, ev):
     requisition_id, _req_source = extract_requisition_id(
         ev.get("subject") or "", ev.get("snippet") or ""
     )
-    exists = (
-        db.query(Job).filter(Job.company_id == comp.id, Job.title.ilike(role)).all()
+    wanted_tokens = _title_tokens(role)
+    siblings = (
+        db.query(Job)
+        .filter(Job.company_id == comp.id, Job.status.notin_(("Rejected", "Not Interested")))
+        .all()
     )
+    # Cross-source duplicates: the same application reaches the tracker from a job board and a
+    # TA/HR reply with different word order or punctuation. Compare normalised title tokens, not
+    # the literal string, so the reply attaches to the existing row.
+    exists = [j for j in siblings if wanted_tokens and _title_tokens(j.title) == wanted_tokens]
+    if not exists:
+        exists = [j for j in siblings if (j.title or "").strip().lower() == role.strip().lower()]
     if exists:
         # The same title can exist twice (a discovery row and the real application): attach to the
         # application the operator has actually recorded, not the oldest row.

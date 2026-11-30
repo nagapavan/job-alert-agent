@@ -4009,6 +4009,9 @@ const ALL_FEATURE_KEYS = [
 
 function applyFeatureFlags(flags) {
     featureFlags = flags || {};
+    // The channel panel and the preferences fetch race on load: whichever finishes second must
+    // repaint, or a channel reads "Disabled" after its flag has already arrived.
+    if (document.getElementById("gmail-engine-status")) loadDiscoveryEngineHealth();
     const map = {
         ats_portals: "trigger-scrape-btn",
         google_jobs: "trigger-google-jobs-btn",
@@ -4361,6 +4364,14 @@ async function loadGmailSection() {
         if (idInput && !idInput.value && s.client_id) {
             idInput.value = s.client_id;
         }
+        const labelsInput = document.getElementById("gmail-status-labels");
+        if (labelsInput && document.activeElement !== labelsInput) {
+            labelsInput.value = s.status_labels || "";
+        }
+        const sendersInput = document.getElementById("gmail-extra-senders");
+        if (sendersInput && document.activeElement !== sendersInput) {
+            sendersInput.value = s.extra_senders || "";
+        }
         if (s.secret_looks_invalid) {
             statusEl.innerText = "⚠️ The saved Client Secret looks like the Client ID. Re-paste the real secret (starts with 'GOCSPX-').";
         } else if (s.connected) {
@@ -4590,15 +4601,23 @@ async function emailReviewIgnoreDomain(id) {
 async function saveGmailCredentials() {
     const clientId = document.getElementById("gmail-client-id").value.trim();
     const clientSecret = document.getElementById("gmail-client-secret").value.trim();
-    if (!clientId && !clientSecret) { showToast("Enter a client ID or secret first."); return; }
+    const labels = (document.getElementById("gmail-status-labels")?.value || "").trim();
+    const senders = (document.getElementById("gmail-extra-senders")?.value || "").trim();
+    if (!clientId && !clientSecret && !labels && !senders) {
+        showToast("Enter a client ID, secret, or a mail source first.");
+        return;
+    }
     try {
         const res = await fetch(`${API_BASE}/api/gmail/credentials`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ client_id: clientId, client_secret: clientSecret })
+            body: JSON.stringify({
+                client_id: clientId, client_secret: clientSecret,
+                status_labels: labels, extra_senders: senders
+            })
         });
         if (!res.ok) throw new Error((await res.json()).detail || "Failed to save client");
-        showToast("🔐 Gmail OAuth client saved.");
+        showToast("🔐 Gmail settings saved.");
         document.getElementById("gmail-client-secret").value = "";
         loadGmailSection();
     } catch (e) {

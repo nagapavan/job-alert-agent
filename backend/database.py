@@ -394,6 +394,8 @@ class ProcessedEmail(Base):
     id = Column(Integer, primary_key=True, index=True)
     message_id = Column(String(255), unique=True, index=True, nullable=False)
     processed_at = Column(DateTime, default=utc_now)
+    # Which classifier vocabulary decided this message; older rows are re-evaluated once.
+    classifier_version = Column(Integer, default=0, nullable=False)
 
 
 class PendingEmailApplication(Base):
@@ -1010,6 +1012,17 @@ def _auto_migrate(engine) -> None:
                     conn.execute(text("ALTER TABLE user_preferences ADD COLUMN extra_skills_json TEXT DEFAULT '[]';"))
         except Exception as mig_err:
             logger.error(f"Schema auto-migration failed for table 'user_preferences': {mig_err}")
+
+    if "processed_emails" in existing_tables:
+        try:
+            col_names = {c["name"] for c in inspector.get_columns("processed_emails")}
+            with engine.begin() as conn:
+                if "classifier_version" not in col_names:
+                    conn.execute(text(
+                        "ALTER TABLE processed_emails ADD COLUMN classifier_version INTEGER DEFAULT 0;"
+                    ))
+        except Exception as mig_err:
+            logger.error(f"Schema auto-migration failed for table 'processed_emails': {mig_err}")
 
     if "resume_chunks" in existing_tables:
         try:

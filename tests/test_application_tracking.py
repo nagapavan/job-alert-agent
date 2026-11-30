@@ -1285,3 +1285,28 @@ def test_an_unpublished_posting_notice_closes_the_tracked_application(db_session
     db_session.refresh(job)
     assert job.status == "Closed"
     assert job.rejected_at is None
+
+
+def test_a_cross_source_reply_attaches_to_the_existing_application(db_session):
+    """The same role reaches the tracker with different word order from another source."""
+    from backend.main import _ensure_tracked_job_for_email_event
+
+    comp = Company(name="AcmeCrossSource", domain="acmecross.test")
+    db_session.add(comp)
+    db_session.flush()
+    existing = Job(company_id=comp.id, title="Principal Engineer, Data",
+                   status="Applied", url="https://x/a")
+    db_session.add(existing)
+    db_session.commit()
+
+    job = _ensure_tracked_job_for_email_event(db_session, {
+        "company": "AcmeCrossSource",
+        "role": "Principal Data Engineer",
+        "subject": "Interview invitation - Principal Data Engineer",
+        "snippet": "Please pick a time.",
+        "domain": "acmecross.test",
+    })
+    db_session.commit()
+
+    assert job.id == existing.id
+    assert db_session.query(Job).filter(Job.company_id == comp.id).count() == 1

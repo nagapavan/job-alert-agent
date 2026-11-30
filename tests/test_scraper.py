@@ -1082,3 +1082,21 @@ def test_a_leading_notice_segment_is_never_the_employer():
     )
     assert extracted["company"] == "Globex"
     assert extracted["role"] == "Staff Data Engineer"
+
+
+def test_prose_receipts_name_the_full_role():
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    lyric = extract_company_and_role_from_email_header(
+        "Thanks for applying to Acme! - Hi Candidate! Thanks for applying to Principal "
+        "Software Engineer - Data at Acme — we're excited to hear from you.",
+        "", "Acme Hiring Team <careers@acme.test>",
+    )
+    assert lyric["company"] == "Acme"
+    assert lyric["role"] == "Principal Software Engineer - Data"
+
+    workday = extract_company_and_role_from_email_header(
+        "Great News! We've Received Your Application for the Software Engineering PMTS "
+        "(NodeJs, Javascript, Distributed Systems) Position", "", "acme@myworkday.com",
+    )
+    assert workday["role"] == "Software Engineering PMTS (NodeJs, Javascript, Distributed Systems)"

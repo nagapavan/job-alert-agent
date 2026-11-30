@@ -1705,13 +1705,24 @@ def _typed_dash_segments(text: str):
         if kind != "company":
             continue
         if re.search(r"\b(?:notification|invitation|application|interview|update|alert|status|"
-                     r"unpublished|reminder)\b", value, re.I):
+                     r"unpublished|reminder|thanks|applying|great news|received)\b", value, re.I):
             continue
         company_index = index
         break
     if company_index is None:
         return None, None
-    titles = [value for kind, value in kinds[title_index:] if kind == "title"]
+    titles = []
+    for kind, value in kinds[title_index:]:
+        if kind != "title":
+            continue
+        # A greeting or exclamation marks prose ("Hi Candidate! Thanks for applying to …"), not
+        # a title segment, however many role words it happens to contain.
+        if "!" in value or re.match(r"^(?:hi|hello|hey|thanks|thank you|great news|we(?:'ve| have))\b",
+                                    value, re.I):
+            break
+        titles.append(value)
+    if not titles:
+        return None, None
     return kinds[company_index][1], " - ".join(titles)
 
 
@@ -1733,6 +1744,21 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
                 # ("for your interviews with Microsoft" is not a title).
                 if 3 <= len(title) <= 90 and looks_like_role(title):
                     return title
+
+    # "Thanks for applying to <Role> at <Company>" and "We've received your application for the
+    # <Role> Position" name the role in prose; the generic regex below would collapse both to a
+    # role noun ("Software Engineer") and lose the specialisation.
+    for pattern in (
+        r".*(?:applying|applied)\s+(?:to|for)\s+(?:the\s+)?(.+?)\s+at\s+",
+        r".*(?:application|applied)\s+for\s+(?:the\s+)?(.{3,120}?)\s+(?:position|role|opening)\b",
+    ):
+        # Greedy prefix: "Thanks for applying to Lyric! - Hi X! Thanks for applying to <Role> at
+        # Lyric" repeats the phrase, and only the last occurrence names the role.
+        match = re.search(pattern, subject or "", re.I)
+        if match:
+            title = match.group(1).strip(" .,-–—")
+            if 3 <= len(title) <= 110 and looks_like_role(title):
+                return title
 
     _dash_company, dash_role = _typed_dash_segments(subject)
     if dash_role and looks_like_role(dash_role):

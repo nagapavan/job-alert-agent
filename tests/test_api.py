@@ -2526,3 +2526,15 @@ def test_skip_suggestions_endpoint_is_advisory(db_session):
     assert any(s["topic"] == "kubernetes" and s["count"] >= 2 for s in body["suggestions"])
     # Nothing is written until the operator accepts a suggestion.
     assert "kubernetes" not in (client.get("/api/preferences").json()["skip_topics"] or "")
+
+
+def test_gmail_mail_sources_roundtrip():
+    """Labels and extra senders are product settings, not environment-only switches."""
+    res = client.post("/api/gmail/credentials", json={
+        "status_labels": "Jobs/Applications, Call invites",
+        "extra_senders": "acme.com, globex.test",
+    })
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status_labels"] == "Jobs/Applications, Call invites"
+    assert body["extra_senders"] == "acme.com, globex.test"

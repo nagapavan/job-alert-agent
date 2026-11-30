@@ -1482,6 +1482,16 @@
                         <input id="gmail-client-secret" type="password" class="settings-input"
                             autocomplete="new-password" spellcheck="false" autocapitalize="off"
                             placeholder="Leave blank to keep current" />
+                        <div class="settings-group" style="margin-top:12px;">
+                            <div class="settings-group-title">📬 Mail sources</div>
+                            <div class="settings-hint" style="margin-bottom:6px;">Optional. Job labels you already use are detected automatically; add labels or employer domains here when your mail is filed differently.</div>
+                            <label>Gmail labels</label>
+                            <input id="gmail-status-labels" class="settings-input" autocomplete="off"
+                                placeholder="Jobs/Applications, Call invites" />
+                            <label>Extra sender domains</label>
+                            <input id="gmail-extra-senders" class="settings-input" autocomplete="off"
+                                placeholder="acme.com, careers.globex.com" />
+                        </div>
                         <div style="display:flex;gap:8px;flex-wrap:wrap;">
                             <button class="btn btn-outline btn-sm" onclick="saveGmailCredentials()">Save Client</button>
                             <button class="btn btn-primary btn-sm" onclick="connectGmail()">Connect Gmail</button>

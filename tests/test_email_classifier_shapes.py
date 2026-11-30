@@ -152,3 +152,63 @@ def test_the_closure_subject_is_recognised_as_a_posting_closure():
         "subject": "Unpublished Job Notification - Acme - Product Developer III",
         "snippet": "",
     })
+
+
+def test_confirmation_wording_variants_are_application_receipts():
+    """Job boards and Workday tenants phrase the receipt differently from the original list."""
+    for subject, sender in (
+        ("Thanks for applying to Acme! - Hi Candidate! Thanks for applying to Principal "
+         "Software Engineer - Data at Acme", "Acme Hiring Team <careers@acme.test>"),
+        ("Great News! We've Received Your Application for the Software Engineering PMTS "
+         "(NodeJs, Javascript, Distributed Systems) Position", "acme@myworkday.com"),
+    ):
+        out = classify_email(subject, "", sender)
+        assert out["category"] == "application_received", subject
+        assert "application.receipt" in out["matched"]
+
+
+def test_the_status_query_searches_for_receipt_wording():
+    query = build_status_query()
+    assert 'subject:"thanks for applying"' in query
+    assert 'subject:"received your application"' in query
+
+
+def test_auto_discovered_labels_widen_the_query(monkeypatch):
+    from backend import gmail_client
+
+    monkeypatch.setattr(gmail_client, "_LABEL_CACHE", {"at": 0.0, "labels": []})
+    query = build_status_query(labels=["Jobs/Applications"])
+    assert 'label:"Jobs/Applications"' in query
+
+
+def test_label_discovery_keeps_job_labels_and_skips_system_labels(monkeypatch):
+    from backend import gmail_client
+
+    class _Labels:
+        def list(self, userId):
+            assert userId == "me"
+            return self
+
+        def execute(self):
+            return {"labels": [
+                {"name": "Jobs/Applications", "type": "user"},
+                {"name": "CATEGORY_UPDATES", "type": "system"},
+                {"name": "Receipts", "type": "user"},
+            ]}
+
+    class _Users:
+        def labels(self):
+            return _Labels()
+
+    class _Service:
+        def users(self):
+            return _Users()
+
+    monkeypatch.setattr(gmail_client, "_LABEL_CACHE", {"at": 0.0, "labels": []})
+    assert gmail_client.discover_job_labels(_Service()) == ["Jobs/Applications"]
+
+
+def test_saved_extra_senders_join_the_query():
+    query = build_status_query(extra_senders=["acme.com", "globex.test"])
+    assert "from:acme.com" in query
+    assert "from:globex.test" in query

@@ -217,3 +217,44 @@ def test_the_last_slice_switches_to_the_steady_watermark(
     assert state_out["status"]["after"] == gmail_client.datetime.now(
         gmail_client.timezone.utc
     ).date().isoformat()
+
+
+@patch("backend.scraper.extract_company_and_role_from_email_header")
+@patch("backend.gmail_client.build_service")
+@patch("backend.config.get_gmail_settings")
+def test_a_message_decided_by_an_older_classifier_is_re_evaluated(
+    mock_settings, mock_build, mock_extract, db_session, tmp_path, monkeypatch
+):
+    """A vocabulary fix must reach mail the old rules already deduped as processed."""
+    from backend.email_shapes import EMAIL_CLASSIFIER_VERSION
+
+    monkeypatch.setattr(gmail_client, "SYNC_STATE_FILE", tmp_path / "state.json")
+    mock_settings.return_value = dict(SETTINGS)
+    mock_extract.return_value = {"company": "Acme", "role": "Staff Engineer"}
+    mock_build.return_value = _service_for(
+        "Thanks for applying to Acme!", "Acme <careers@acme.test>", ""
+    )
+    db_session.add(ProcessedEmail(message_id="m1", classifier_version=0))
+    db_session.commit()
+
+    events = gmail_client.run_gmail_sync(db_session)
+    assert [e["event_type"] for e in events] == ["application_received"]
+    assert db_session.query(ProcessedEmail).one().classifier_version == EMAIL_CLASSIFIER_VERSION
+
+
+@patch("backend.gmail_client.build_service")
+@patch("backend.config.get_gmail_settings")
+def test_a_message_at_the_current_version_is_not_re_read(
+    mock_settings, mock_build, db_session, tmp_path, monkeypatch
+):
+    from backend.email_shapes import EMAIL_CLASSIFIER_VERSION
+
+    monkeypatch.setattr(gmail_client, "SYNC_STATE_FILE", tmp_path / "state.json")
+    mock_settings.return_value = dict(SETTINGS)
+    svc = _service_for("Thanks for applying to Acme!", "Acme <careers@acme.test>", "")
+    mock_build.return_value = svc
+    db_session.add(ProcessedEmail(message_id="m1", classifier_version=EMAIL_CLASSIFIER_VERSION))
+    db_session.commit()
+
+    assert gmail_client.run_gmail_sync(db_session) == []
+    svc.users().messages().get.assert_not_called()

@@ -14,6 +14,11 @@ Everything is derived from this table:
 
 import re
 from dataclasses import dataclass
+
+# Bump when a rule/guard changes what an existing message would classify as. ``ProcessedEmail``
+# records the version that decided a message; a message decided by an older version is re-read
+# once instead of staying deduped forever.
+EMAIL_CLASSIFIER_VERSION = 1
 from typing import Pattern, Sequence, Tuple
 
 
@@ -115,12 +120,17 @@ RULES: Sequence[Rule] = (
     Rule(
         "application.receipt", "application_received",
         r"(?:application successful|thank(?:s| you) for (?:your )?application|"
+        r"thank(?:s| you) for applying|"
         r"your application\b.{0,80}?\b(?:was|has been|is)\s+(?:received|submitted|delivered|"
-        r"viewed|sent)|submit(?:ted)? your application|we (?:have )?received your application|"
+        r"viewed|sent)|submit(?:ted)? your application|"
+        r"we(?:'ve| have) received your application|received your application for|"
         r"application (?:received|submitted))",
-        priority=70, weight=1.0,
+        # A receipt names the employer and the role, so it clears the auto-create gate even when
+        # the sender is an unknown employer domain rather than an ATS.
+        priority=70, weight=1.5,
         veto=(r"application follow\s?up", r"application manager", r"application/m?l\b"),
-        query_terms=("application", "your application", "thank you for your application"),
+        query_terms=("application", "your application", "thank you for your application",
+                     "thanks for applying", "received your application"),
     ),
 
     Rule(
