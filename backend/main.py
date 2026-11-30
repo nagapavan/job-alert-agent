@@ -3827,10 +3827,14 @@ def analyze_job_match_endpoint(
             error="Job description is too short to score reliably. Open the full posting and retry.",
         )
 
-    evidence = []
+    evidence: List[str] = []
     if active_resume:
         try:
-            evidence = top_evidence(db, active_resume.id, description, k=4)  # pyright: ignore[reportArgumentType]
+            # Roles/projects only: the flat skills block reads as evidence for any requirement.
+            chunks = top_evidence(
+                db, active_resume.id, description, k=4, sections=("role", "project")
+            )  # pyright: ignore[reportArgumentType]
+            evidence = [item["text"] for item in chunks]
         except Exception as ev_err:
             logger.debug(f"Resume evidence retrieval skipped: {ev_err}")
 

@@ -124,6 +124,10 @@ class ResumeChunk(Base):
     )
     section = Column(String(50), default="other")   # skills | role | project | education
     text = Column(Text, nullable=False)
+    # Position within the resume's chunk list, and a hash of ``text`` so a re-index can tell an
+    # unchanged chunk from an edited one without re-embedding it.
+    ordinal = Column(Integer, default=0, nullable=False)
+    content_hash = Column(String(64), nullable=True)
     embedding = Column(SafeVector(384), nullable=True)
     embedding_model = Column(String(128), nullable=True)
     embedding_dim = Column(Integer, nullable=True)
@@ -1006,6 +1010,17 @@ def _auto_migrate(engine) -> None:
                     conn.execute(text("ALTER TABLE user_preferences ADD COLUMN extra_skills_json TEXT DEFAULT '[]';"))
         except Exception as mig_err:
             logger.error(f"Schema auto-migration failed for table 'user_preferences': {mig_err}")
+
+    if "resume_chunks" in existing_tables:
+        try:
+            col_names = {c["name"] for c in inspector.get_columns("resume_chunks")}
+            with engine.begin() as conn:
+                if "ordinal" not in col_names:
+                    conn.execute(text("ALTER TABLE resume_chunks ADD COLUMN ordinal INTEGER DEFAULT 0;"))
+                if "content_hash" not in col_names:
+                    conn.execute(text("ALTER TABLE resume_chunks ADD COLUMN content_hash VARCHAR(64);"))
+        except Exception as mig_err:
+            logger.error(f"Schema auto-migration failed for table 'resume_chunks': {mig_err}")
 
     if "dismissed_job_patterns" in existing_tables:
         try:
