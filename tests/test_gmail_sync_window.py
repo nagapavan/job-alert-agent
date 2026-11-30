@@ -137,7 +137,11 @@ def test_a_capped_pass_does_not_advance_the_watermark(
     gmail_client.run_gmail_sync(db_session, stats=stats, state_out=state_out)
 
     assert stats["truncated_passes"] == ["status"]
-    assert "status" not in state_out
+    # The slice was too wide: the cursor stays at the slice start and the slice is halved.
+    status_cursor = state_out["status"]
+    assert status_cursor["after"] == "2026-09-01"
+    assert status_cursor["backfill"] is True
+    assert status_cursor["slice_days"] == 3
     assert gmail_client.load_sync_state() == {}
 
 
@@ -164,3 +168,52 @@ def test_a_complete_pass_advances_the_watermark(
     assert state_out["status"]["after"]
     gmail_client.save_sync_state(state_out)
     assert gmail_client.load_sync_state()["status"]["after"]
+
+
+def test_first_run_walks_the_window_in_slices():
+    """A 90-day first run starts at the window floor and closes each slice with `before:`."""
+    from backend.gmail_client import build_status_query
+
+    query = build_status_query(after="2026-09-01", before="2026-09-08")
+    assert "after:2026/08/31" in query      # one day of overlap
+    assert "before:2026/09/08" in query
+
+
+@patch("backend.scraper.extract_company_and_role_from_email_header")
+@patch("backend.gmail_client.build_service")
+@patch("backend.config.get_gmail_settings")
+def test_a_complete_slice_advances_to_the_next_slice(
+    mock_settings, mock_build, mock_extract, db_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(gmail_client, "SYNC_STATE_FILE", tmp_path / "state.json")
+    gmail_client.save_sync_state({"status": {"after": "2026-09-01", "backfill": True, "slice_days": 7}})
+    mock_settings.return_value = dict(SETTINGS)
+    mock_extract.return_value = {"company": None, "role": None}
+    mock_build.return_value = _service_for("Thank you for applying", "Recruiter <no-reply@acme.test>", "received")
+
+    state_out: dict = {}
+    gmail_client.run_gmail_sync(db_session, state_out=state_out)
+
+    assert state_out["status"]["after"] == "2026-09-08"
+    assert state_out["status"]["backfill"] is True
+
+
+@patch("backend.scraper.extract_company_and_role_from_email_header")
+@patch("backend.gmail_client.build_service")
+@patch("backend.config.get_gmail_settings")
+def test_the_last_slice_switches_to_the_steady_watermark(
+    mock_settings, mock_build, mock_extract, db_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(gmail_client, "SYNC_STATE_FILE", tmp_path / "state.json")
+    gmail_client.save_sync_state({"status": {"after": "2026-11-25", "backfill": True, "slice_days": 7}})
+    mock_settings.return_value = dict(SETTINGS)
+    mock_extract.return_value = {"company": None, "role": None}
+    mock_build.return_value = _service_for("Thank you for applying", "Recruiter <no-reply@acme.test>", "received")
+
+    state_out: dict = {}
+    gmail_client.run_gmail_sync(db_session, state_out=state_out)
+
+    assert "backfill" not in state_out["status"]
+    assert state_out["status"]["after"] == gmail_client.datetime.now(
+        gmail_client.timezone.utc
+    ).date().isoformat()

@@ -2990,13 +2990,33 @@ def search_qa_memory(
     return matches[:top_k]
 
 
+_COMPANY_LEGAL_SUFFIXES = ("inc", "llc", "ltd", "limited", "corp", "corporation", "gmbh",
+                           "pvt", "private", "plc", "co", "company", "technologies", "technology",
+                           "solutions", "systems", "group", "holdings")
+
+
+def _normalise_company(value: str) -> str:
+    """Lowercase, punctuation-free, legal-suffix-free company key."""
+    words = re.sub(r"[^a-z0-9 ]+", " ", (value or "").lower()).split()
+    while words and words[-1] in _COMPANY_LEGAL_SUFFIXES:
+        words.pop()
+    return " ".join(words)
+
+
 def _companies_match(a: str, b: str) -> bool:
-    """Tolerant employer match: 'Google' == 'google' == 'Google LLC'."""
-    a = (a or "").strip().lower()
-    b = (b or "").strip().lower()
+    """Employer match on a word boundary, so a prefix is never a match.
+
+    ``Google`` == ``google`` == ``Google LLC``, but ``Meta`` does not match ``Metabase``: a
+    substring test filed dismissals against the wrong employer.
+    """
+    a = _normalise_company(a)
+    b = _normalise_company(b)
     if not a or not b:
         return False
-    return a == b or a in b or b in a
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return re.search(rf"\b{re.escape(shorter)}\b", longer) is not None
 
 
 def check_semantic_dismissal(
@@ -3106,9 +3126,19 @@ def index_dismissed_job_pattern(
         return None
 
     from backend.database import DismissedJobPattern
+    from backend.scraper import looks_like_role
 
-    clean_title = job_title.split("\n")[0].strip()
-    clean_company = (company_name or "").strip()[:255] or None
+    clean_title = " ".join(job_title.split("\n")[0].split())[:255]
+    clean_company = " ".join((company_name or "").split())[:255] or None
+
+    # A title-shaped "company" would scope the rule to an employer that does not exist, and a
+    # missing company would make it hide the title everywhere. Refuse instead of guessing.
+    if clean_company and looks_like_role(clean_company):
+        logger.warning(
+            "Not indexing a dismissal for '%s': the company looks like a role ('%s').",
+            clean_title, clean_company,
+        )
+        return None
 
     query = db.query(DismissedJobPattern).filter(
         DismissedJobPattern.title.ilike(clean_title)
@@ -3132,6 +3162,29 @@ def index_dismissed_job_pattern(
     db.add(pattern)
     db.flush()
     return pattern
+
+
+def retire_dismissed_job_pattern(db, job_title: str, company_name: str | None = None) -> int:
+    """Deletes the rule that would keep hiding this role after the operator reconsiders it.
+
+    Un-dismissing used to leave the negative-memory rule in place, so the same posting stayed
+    hidden forever. Matching is the same title + employer test the filter uses.
+    """
+    from backend.database import DismissedJobPattern
+
+    wanted_title = " ".join((job_title or "").split()).lower()
+    if not wanted_title:
+        return 0
+    removed = 0
+    for row in db.query(DismissedJobPattern).all():
+        row_title = " ".join((row.title or "").split()).lower()
+        if row_title != wanted_title:
+            continue
+        if company_name and row.company_name and not _companies_match(row.company_name, company_name):
+            continue
+        db.delete(row)
+        removed += 1
+    return removed
 
 
 # -------------------------------------------------------------

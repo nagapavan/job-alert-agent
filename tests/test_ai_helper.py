@@ -1266,3 +1266,40 @@ def test_generate_text_omits_timeout_by_default():
         ai_helper.generate_text("sys", "user")
     assert "timeout" not in mock_submit.call_args.kwargs
 
+
+
+def test_company_match_is_word_bounded():
+    from backend.ai_helper import _companies_match
+
+    assert _companies_match("Micron", "Micron Technology")
+    assert _companies_match("Google LLC", "google")
+    assert not _companies_match("Meta", "Metabase")
+
+
+def test_a_title_shaped_company_is_not_indexed(db_session):
+    """A role captured as the employer would scope the rule to a company that does not exist."""
+    from backend.ai_helper import index_dismissed_job_pattern
+
+    assert index_dismissed_job_pattern(
+        job_title="Staff Backend Engineer",
+        job_description="",
+        db=db_session,
+        company_name="Senior Software Engineer",
+    ) is None
+
+
+def test_reconsidering_a_dismissal_retires_its_rule(db_session):
+    from backend.ai_helper import index_dismissed_job_pattern, retire_dismissed_job_pattern
+    from backend.database import DismissedJobPattern
+
+    index_dismissed_job_pattern(
+        job_title="Staff Backend Engineer", job_description="", db=db_session,
+        company_name="Acme",
+    )
+    db_session.commit()
+    assert db_session.query(DismissedJobPattern).count() == 1
+
+    removed = retire_dismissed_job_pattern(db_session, "Staff Backend Engineer", "Acme")
+    db_session.commit()
+    assert removed == 1
+    assert db_session.query(DismissedJobPattern).count() == 0

@@ -92,6 +92,10 @@ ALERT_MAX_MESSAGES = int(os.environ.get("GMAIL_ALERT_MAX_MESSAGES", "200"))
 # Where the last successful pass left off, so a run does not re-walk the whole window.
 SYNC_STATE_FILE = Path(__file__).resolve().parent.parent / "data" / "gmail_sync_state.json"
 
+# A first run walks its whole window in slices this wide, so one pass can always finish. A slice
+# that hits the message cap is halved (down to one day) instead of being abandoned.
+SLICE_DAYS = int(os.environ.get("GMAIL_SLICE_DAYS", "7"))
+
 
 def is_linkedin_alert_sender(sender: str) -> bool:
     """True for the LinkedIn alert-digest senders (never recruiter message notifications)."""
@@ -110,33 +114,64 @@ def is_google_alerts_sender(sender: str) -> bool:
     return "googlealerts-noreply@google.com" in (sender or "").lower()
 
 
-def _window_clause(after: Optional[str], window_days: int) -> str:
-    """``after:`` from the stored watermark (one day of overlap), else a rolling window.
+def _window_clause(after: Optional[str], window_days: int,
+                   before: Optional[str] = None) -> str:
+    """``after:`` (one day of overlap) and an optional ``before:`` for a backfill slice.
 
-    Gmail's ``after:`` is day-granular, so the previous day is re-scanned; ``ProcessedEmail``
-    dedup makes the overlap free.
+    Gmail's ``after:``/``before:`` are day-granular, so the previous day is re-scanned;
+    ``ProcessedEmail`` dedup makes the overlap free. ``before`` closes the slice so a 90-day
+    backfill can be read a week at a time instead of in one impossible pass.
     """
+    clause = f"newer_than:{max(1, window_days)}d"
     if after:
         try:
             since = datetime.strptime(str(after)[:10], "%Y-%m-%d").date() - timedelta(days=1)
-            return f"after:{since:%Y/%m/%d}"
+            clause = f"after:{since:%Y/%m/%d}"
         except ValueError:
             logger.warning(f"Gmail watermark '{after}' is not a date; using a rolling window.")
-    return f"newer_than:{max(1, window_days)}d"
+    if before:
+        try:
+            until = datetime.strptime(str(before)[:10], "%Y-%m-%d").date()
+            clause = f"{clause} before:{until:%Y/%m/%d}"
+        except ValueError:
+            logger.warning(f"Gmail slice end '{before}' is not a date; ignoring it.")
+    return clause
 
 
-def build_status_query(after: Optional[str] = None, window_days: int = STATUS_WINDOW_DAYS) -> str:
+def _extra_senders_clause() -> str:
+    """Opt-in employer domains (`GMAIL_EXTRA_SENDERS=a.com,b.com`) for status mail."""
+    raw = os.environ.get("GMAIL_EXTRA_SENDERS", "")
+    domains = [d.strip() for d in raw.split(",") if d.strip()]
+    return " ".join(f"OR from:{domain}" for domain in domains)
+
+
+def _labels_clause() -> str:
+    """Opt-in Gmail labels (`GMAIL_STATUS_LABELS=Jobs/Alerts,Call invites`) as a source.
+
+    Labels are operator-chosen, so this stays empty unless configured; a label catches digests
+    whose subject wording no cue recognises.
+    """
+    raw = os.environ.get("GMAIL_STATUS_LABELS", "")
+    labels = [label.strip() for label in raw.split(",") if label.strip()]
+    return " OR ".join(f'label:"{label}"' if " " in label or "/" in label else f"label:{label}"
+                       for label in labels)
+
+
+def build_status_query(after: Optional[str] = None, window_days: int = STATUS_WINDOW_DAYS,
+                       before: Optional[str] = None) -> str:
     """Narrow query for application status mail and recruiter outreach."""
-    window = _window_clause(after, window_days)
-    return (
-        f"{window} ({GMAIL_STATUS_SENDERS} {GMAIL_STATUS_SUBJECT_CUES}) "
-        f"{GMAIL_STATUS_EXCLUDES}"
-    )
+    window = _window_clause(after, window_days, before)
+    sources = f"{GMAIL_STATUS_SENDERS} {GMAIL_STATUS_SUBJECT_CUES} {_extra_senders_clause()}".strip()
+    labels = _labels_clause()
+    if labels:
+        sources = f"({sources}) OR {labels}"
+    return f"{window} ({sources}) {GMAIL_STATUS_EXCLUDES}"
 
 
-def build_alert_query(after: Optional[str] = None, window_days: int = ALERT_WINDOW_DAYS) -> str:
+def build_alert_query(after: Optional[str] = None, window_days: int = ALERT_WINDOW_DAYS,
+                      before: Optional[str] = None) -> str:
     """Narrow query for alert digests only (their own window and cap)."""
-    window = _window_clause(after, window_days)
+    window = _window_clause(after, window_days, before)
     return f"{window} ({GMAIL_ALERT_SENDERS})"
 
 
@@ -694,27 +729,66 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
     alerts_had_watermark = bool((state.get("alerts") or {}).get("after"))
     matched = 0
     per_pass: Dict[str, int] = {}
+    backfill_passes: Dict[str, bool] = {}
+    today = datetime.now(timezone.utc).date()
+
+    def _window(pass_name: str, window_days: int) -> Dict[str, Any]:
+        """Resolves this pass's window: a backfill slice, or the steady-state watermark.
+
+        First run: start at the window floor and walk forward in ``SLICE_DAYS`` slices, so the
+        pass always finishes. Once the last slice reaches today, the cursor collapses to the
+        open-ended watermark the steady state uses.
+        """
+        entry = dict(state.get(pass_name) or {})
+        slice_days = max(1, int(entry.get("slice_days") or SLICE_DAYS))
+        if entry.get("backfill"):
+            after = str(entry.get("after") or (today - timedelta(days=window_days)).isoformat())
+            before = min(datetime.strptime(after[:10], "%Y-%m-%d").date() + timedelta(days=slice_days),
+                         today).isoformat()
+            return {"after": after, "before": before, "backfill": True, "slice_days": slice_days}
+        if entry.get("after"):
+            return {"after": str(entry["after"]), "before": None, "backfill": False,
+                    "slice_days": slice_days}
+        floor = (today - timedelta(days=window_days)).isoformat()
+        return {"after": floor,
+                "before": min(today - timedelta(days=window_days) + timedelta(days=slice_days),
+                              today).isoformat(),
+                "backfill": True, "slice_days": slice_days}
+
     try:
-        for pass_name, query, cap in (
-            ("status", build_status_query((state.get("status") or {}).get("after")), STATUS_MAX_MESSAGES),
-            ("alerts", build_alert_query((state.get("alerts") or {}).get("after")), ALERT_MAX_MESSAGES),
+        for pass_name, window_days, cap, build in (
+            ("status", STATUS_WINDOW_DAYS, STATUS_MAX_MESSAGES, build_status_query),
+            ("alerts", ALERT_WINDOW_DAYS, ALERT_MAX_MESSAGES, build_alert_query),
         ):
+            window = _window(pass_name, window_days)
+            backfill_passes[pass_name] = bool(window["backfill"])
+            query = build(window["after"], window_days=window_days, before=window["before"])
             ids = list_message_ids_for(service, query, cap)
             per_pass[pass_name] = len(ids)
             matched += len(ids)
             for mid in ids:
                 process(mid)
-            # Advance the cursor only for a pass that ran to completion; a pass that hit its cap
-            # has not seen the rest of the window, so advancing would skip it permanently.
+            now = datetime.now(timezone.utc)
             if len(ids) >= cap:
+                # The slice was too wide to finish: halve it and keep the same start. At one day
+                # there is nothing left to halve, so the cursor holds and the next run re-reads.
+                narrowed = dict(window)
+                narrowed["slice_days"] = max(1, window["slice_days"] // 2)
+                state[pass_name] = {**narrowed, "synced_at": now.isoformat()}
                 logger.warning(
-                    f"Gmail {pass_name} pass hit its cap ({cap}); keeping the previous cursor so "
-                    "the remainder of the window is read next run."
+                    f"Gmail {pass_name} pass hit its cap ({cap}); "
+                    f"{'narrowing the slice to %d day(s)' % narrowed['slice_days'] if window['backfill'] else 'keeping the previous cursor'}."
                 )
                 truncated_passes.append(pass_name)
                 continue
-            now = datetime.now(timezone.utc)
-            state[pass_name] = {"after": now.date().isoformat(), "synced_at": now.isoformat()}
+            if window["backfill"] and window["before"] and window["before"] < today.isoformat():
+                # Slice done, more of the window remains: advance to its end.
+                state[pass_name] = {
+                    "after": window["before"], "backfill": True,
+                    "slice_days": window["slice_days"], "synced_at": now.isoformat(),
+                }
+            else:
+                state[pass_name] = {"after": today.isoformat(), "synced_at": now.isoformat()}
         db.flush()
     finally:
         # The counts are the run's record even when a later pass fails, so "0 messages matched"
@@ -729,6 +803,7 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
             stats["alerts_had_watermark"] = alerts_had_watermark
             # Passes that hit their cap: the caller can tell a complete window from a partial one.
             stats["truncated_passes"] = truncated_passes
+            stats["backfill_passes"] = backfill_passes
             stats["unattributed"] = unattributed
     if state_out is not None:
         # Reached only when every pass ran to completion; a raise above leaves it untouched so

@@ -172,7 +172,8 @@ RULES: Sequence[Rule] = (
         r"job descriptions?|please find below|greetings from|hiring for|we are hiring|"
         r"positions? with|roles? with|on behalf of|new jobs posted|new job match|"
         r"match your search|jobs for you|top jobs|open positions|career opportunities|"
-        r"recommended jobs|is hiring)\b",
+        r"recommended jobs|is hiring|jobs? (?:that )?match your|jobs?\b.{0,40}?\bfor you|"
+        r"match your experience)\b",
         priority=20, weight=1.0,
         query_terms=("job alert", "job alerts", "new job", "new jobs", "match your search",
                      "jobs for you", "top jobs", "open positions", "career opportunities",
@@ -216,9 +217,20 @@ def quote_term(term: str) -> str:
     return f'subject:"{term}"' if " " in term else f"subject:{term}"
 
 
+# Shapes a single phrase cannot express: "…jobs in <city> for you" is not the literal
+# "jobs for you", but both terms live in the subject. Gmail ANDs terms within one clause.
+COMPOUND_CUES: Tuple[str, ...] = (
+    "(subject:jobs subject:for)",
+    "(subject:jobs subject:match)",
+    "(subject:job subject:match)",
+    "(subject:openings subject:for)",
+)
+
+
 def cue_clause() -> str:
     """The OR-joined ``subject:`` clause used by the status query."""
-    return " OR ".join(quote_term(term) for term in dict.fromkeys(QUERY_TERMS))
+    terms = " OR ".join(quote_term(term) for term in dict.fromkeys(QUERY_TERMS))
+    return terms + " OR " + " OR ".join(COMPOUND_CUES)
 
 
 def cue_regex() -> Pattern:

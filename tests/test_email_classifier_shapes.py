@@ -95,3 +95,33 @@ def test_query_and_classifier_share_one_vocabulary():
     clause = cue_clause()
     for cue in ('subject:interview', 'subject:"your application"', 'subject:application'):
         assert cue in clause, cue
+
+
+def test_digest_wording_variants_are_job_alerts():
+    """Phrase matching missed the common digest shapes; both terms are present now."""
+    for subject, sender in (
+        ("IND Senior Staff Software Engineer, AI at Acme and 7 more jobs in Hyderabad for you. Apply Now.",
+         "Glassdoor Jobs <noreply@glassdoor.com>"),
+        ("IT/Tech Jobs that match your experience", "hirist.com <noreply@hirist.com>"),
+    ):
+        assert classify_email(subject, "", sender)["category"] == "job_alert", subject
+
+
+def test_the_query_carries_composite_cues_for_digest_wording():
+    query = build_status_query()
+    assert "(subject:jobs subject:for)" in query
+    assert "(subject:jobs subject:match)" in query
+
+
+def test_opt_in_labels_and_senders_widen_the_query(monkeypatch):
+    monkeypatch.setenv("GMAIL_STATUS_LABELS", "Jobs/Alerts")
+    monkeypatch.setenv("GMAIL_EXTRA_SENDERS", "acme.com")
+    query = build_status_query()
+    assert 'label:"Jobs/Alerts"' in query
+    assert "from:acme.com" in query
+
+
+def test_the_query_is_unchanged_without_opt_ins(monkeypatch):
+    monkeypatch.delenv("GMAIL_STATUS_LABELS", raising=False)
+    monkeypatch.delenv("GMAIL_EXTRA_SENDERS", raising=False)
+    assert "label:" not in build_status_query()

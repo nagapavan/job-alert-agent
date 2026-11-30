@@ -153,6 +153,7 @@ from backend.ai_helper import (
     generate_interview_questions,
     generate_text,
     index_dismissed_job_pattern,
+    retire_dismissed_job_pattern,
     parse_resume_to_json,
 )
 from backend.chat_agent import CareerChatAgent
@@ -1258,6 +1259,7 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
                     "alert_messages": int(stats.get("alert_messages_matched") or 0),
                     "emails_new": int(stats.get("new_processed") or 0),
                     "unattributed_mails": int(stats.get("unattributed") or 0),
+                    "gmail_backfill": stats.get("backfill_passes") or {},
                     "events": len(events),
                     "status_updates": updates,
                     "opportunities_added": opportunities,
@@ -2163,6 +2165,11 @@ def update_job_status(
             db=db,
             reason=f"User marked as {payload.status}",
             company_name=job.company.name if job.company else None,
+        )
+    elif old_status in ("Not Interested", "Ignored"):
+        # Reconsidered: retire the rule that would otherwise keep hiding this role.
+        retire_dismissed_job_pattern(
+            db, job.title, job.company.name if job.company else None
         )
 
     # Add timeline event
@@ -3356,6 +3363,10 @@ def bulk_update_job_status(payload: BulkStatusRequest, db: Session = Depends(get
                 db=db,
                 reason=f"Bulk marked as {payload.status}",
                 company_name=job.company.name if job.company else None,
+            )
+        else:
+            retire_dismissed_job_pattern(
+                db, job.title, job.company.name if job.company else None
             )
         updated.append(job.id)
 
