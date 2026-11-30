@@ -206,3 +206,39 @@ def test_artifact_guard_applies_with_deterministic_off(mock_assess, db_session):
     )
     assert scored is False
     mock_assess.assert_not_called()
+
+
+@patch("backend.job_scoring.assess_job_requirements")
+def test_an_alert_snippet_is_not_scored(mock_assess, db_session):
+    """A metadata line stored as a description must not invent a score or a seniority gap."""
+    assert _score_job_with_engine(
+        db_session, "resume text",
+        "Senior Engineer, Acme. Remote - 8-13 yrs | Salary: 20-30 LPA - Full time",
+        job_title="Senior Engineer",
+    ) == (0, "", False, None, None, None, None, [], [], [])
+    mock_assess.assert_not_called()
+
+
+def test_rescore_refuses_an_alert_snippet_and_keeps_the_previous_score(db_session):
+    from backend.config import encrypt_data
+    from backend.database import Company, Resume
+
+    resume = Resume(
+        filename="r.md", content_encrypted=encrypt_data("resume text"),
+        parsed_json_encrypted=encrypt_data(json.dumps({"experience": []})), is_active=True,
+    )
+    comp = Company(name="AcmeRescoreArtifact", domain="acmerescore.test")
+    db_session.add_all([resume, comp])
+    db_session.flush()
+    job = Job(
+        company_id=comp.id, title="Senior Engineer",
+        description="Senior Engineer, Acme. Remote - 8-13 yrs | Salary: 20-30 LPA - Full time",
+        status="Interview", match_score=72.0, match_scored=True, score_method="classifier_v1",
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    res = client.post(f"/api/jobs/{job.id}/rescore")
+    assert res.status_code == 409
+    db_session.refresh(job)
+    assert job.match_score == 72.0

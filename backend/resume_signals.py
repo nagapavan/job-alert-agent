@@ -17,7 +17,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from backend.jd_signals import seniority_level
+from backend.jd_signals import SENIORITY_RANK, seniority_level
 
 _YEAR = re.compile(r"(?:19|20)\d{2}")
 _PRESENT = re.compile(r"present|current|now|ongoing|today", re.I)
@@ -168,11 +168,22 @@ def estimate_total_years(
 
 
 def latest_seniority(parsed_json: Optional[Dict[str, Any]]) -> str:
-    """Coarse seniority level of the most recent role, or "unknown"."""
-    entries = (parsed_json or {}).get("experience") or []
-    if not entries:
+    """Coarse seniority of the candidate: the higher of the latest role and the summary.
+
+    A resume can describe the current level in its summary ("Principal / Senior Staff") while
+    the latest role title carries only a leadership qualifier ("… Leader"). Reading the title
+    alone reported a principal-level candidate as below principal and produced a false gap.
+    """
+    parsed = parsed_json or {}
+    entries = parsed.get("experience") or []
+    levels = []
+    if entries:
+        levels.append(seniority_level(str(entries[0].get("title") or "")))
+    levels.append(seniority_level(str(parsed.get("summary") or "")))
+    known = [level for level in levels if level in SENIORITY_RANK]
+    if not known:
         return "unknown"
-    return seniority_level(str(entries[0].get("title") or ""))
+    return max(known, key=SENIORITY_RANK.get)
 
 
 def estimate_technology_years(

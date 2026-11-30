@@ -145,3 +145,11 @@ class TestExperienceYearsOverride:
 
     def test_no_override_still_derives(self):
         assert estimate_total_years({"experience": TIMELINE}, current_year=2026) == 17.33
+
+
+def test_latest_seniority_reads_the_summary_when_the_role_title_is_a_leader_qualifier():
+    parsed = {
+        "summary": "Principal / Senior Staff engineer with 15 years building platforms.",
+        "experience": [{"title": "Engineering Team Leader", "dates": "2024 - Present"}],
+    }
+    assert latest_seniority(parsed) == "principal"

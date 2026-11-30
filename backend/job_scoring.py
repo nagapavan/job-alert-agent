@@ -182,6 +182,22 @@ _JD_CUE_RE = re.compile(
 )
 
 
+def _looks_like_discovery_artifact(description: str, job_title: str = "") -> bool:
+    """True for an alert/mail snippet stored as a description, not a posting.
+
+    Such a row is a single short line of metadata (title, location, work mode, salary, a mail
+    transition arrow). Scoring it invents a low score and a seniority gap from the title alone;
+    the deterministic tests' short-but-real prose must keep scoring.
+    """
+    text = (description or "").strip()
+    if not text or len(text) > 320 or "\n" in text:
+        return False
+    if "→" in text or " | " in text or " · " in text:
+        return True
+    title = (job_title or "").strip().lower()
+    return bool(title) and len(text) < 250 and text.lower().startswith(title)
+
+
 def _looks_like_job_description(text: str) -> bool:
     """Substantive JDs carry role/qualification cues; discovery artifacts (LinkedIn
     alert/saved snippets, Gmail recruiter lines, truncated link previews) do not, so
@@ -218,6 +234,10 @@ def _score_job_with_engine(
         return unscored
     if len(description.strip()) < MIN_JOB_DESCRIPTION_CHARS:
         # No substantive job description -> do not fabricate a score.
+        return unscored
+    if _looks_like_discovery_artifact(description, job_title):
+        # An alert/mail snippet is not a posting. Scoring it invents a low score and a seniority
+        # gap from the title alone, so the row stays unscored instead.
         return unscored
 
     # The user-owned extra-skills profile is evidence on top of the resume: every scoring
@@ -259,8 +279,6 @@ def _score_job_with_engine(
     # A deterministic *error* always falls back (per requirement); a clean "no requirements"
     # result on a non-JD discovery artifact does not, so it does not burn an LLM call.
     if not det_errored and not _looks_like_job_description(description):
-        # Applies with the deterministic path off too: a discovery artifact must not burn a
-        # bounded LLM call (finding 91).
         return unscored
 
     # Bounded LLM fallback for signal-less JDs the deterministic extractor cannot use.

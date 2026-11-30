@@ -3800,7 +3800,16 @@ function renderJobEvidence(latestEvent, totalCount) {
     }
     const when = latestEvent.timestamp ? new Date(latestEvent.timestamp).toLocaleDateString() : "";
     const desc = (latestEvent.description || "").trim();
-    line.innerText = desc ? `${when} • ${desc}` : `${when} • ${(latestEvent.event_type || "").replace(/_/g, " ")}`;
+    // The stored description is a communications log ("Mail <date> from <sender>: A → B — '<subject>'
+    // (note)"). The header only needs the transition; the full text stays in the Activity tab and
+    // on hover, and "Latest update" makes it explicit that this is the newest event, not a history.
+    const transition = desc.match(/from '([^']+)' to '([^']+)'/)
+        || desc.match(/:\s*([^:\n]{1,40}?)\s*(?:→|->)\s*([^—\n(]{1,40})/);
+    const summary = transition
+        ? `${transition[1].trim()} → ${transition[2].trim()}`
+        : (latestEvent.event_type || "update").replace(/_/g, " ");
+    line.innerText = `${when ? `Latest update ${when} · ` : ""}${summary}`;
+    line.title = desc || summary;
     delete line.dataset.empty;
 
     const tabBtn = document.querySelector('.modal-tab-btn[data-tab="activity"]');
