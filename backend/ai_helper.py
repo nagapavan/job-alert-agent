@@ -3192,6 +3192,143 @@ def retire_dismissed_job_pattern(db, job_title: str, company_name: str | None = 
 # -------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Skip-topic suggestions from repeated dismissals
+# ---------------------------------------------------------------------------
+# A dismissal records a *job*, not a reason, so the only honest signal is repetition: a topic
+# that keeps appearing in the roles the operator rejects is worth offering as a skip topic. The
+# result is advisory — nothing is written until the operator accepts a suggestion.
+
+_SENIORITY_WORDS = {
+    "senior", "sr", "staff", "principal", "lead", "leader", "junior", "jr", "intern",
+    "internship", "director", "manager", "head", "vp", "president", "chief", "officer",
+    "associate", "entry", "mid", "midlevel", "distinguished", "fellow", "trainee",
+}
+
+_SUGGESTION_STOPWORDS = _SENIORITY_WORDS | {
+    "remote", "hybrid", "onsite", "on-site", "contract", "contractor", "fulltime",
+    "full-time", "parttime", "part-time", "temporary", "permanent", "and", "or", "the",
+    "for", "with", "of", "in", "at", "to", "a", "an", "ii", "iii", "iv", "v",
+}
+
+_SKILL_SURFACE_CACHE: Optional[List[Tuple["re.Pattern", str, str, bool]]] = None
+
+
+def _skill_surfaces() -> List[Tuple["re.Pattern", str, str, bool]]:
+    """Compiled taxonomy surfaces, once per process.
+
+    An ambiguous canonical ("Go", "React") is matched case-sensitively and only as its canonical
+    spelling, so ordinary prose does not read as a repeated skill.
+    """
+    global _SKILL_SURFACE_CACHE
+    if _SKILL_SURFACE_CACHE is None:
+        from backend.skill_taxonomy import AMBIGUOUS_SKILLS, CANONICAL_BY_SURFACE
+
+        surfaces: List[Tuple["re.Pattern", str, str, bool]] = []
+        for surface, canonical in CANONICAL_BY_SURFACE.items():
+            ambiguous = canonical in AMBIGUOUS_SKILLS
+            token = canonical if ambiguous else surface
+            flags = 0 if ambiguous else re.I
+            pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", flags)
+            surfaces.append((pattern, canonical, token if ambiguous else token.lower(), ambiguous))
+        _SKILL_SURFACE_CACHE = surfaces
+    return _SKILL_SURFACE_CACHE
+
+
+def _taxonomy_skills_in(text: str) -> set:
+    """Taxonomy skills present in ``text``; a substring prefilter keeps the regex sweep cheap."""
+    text = (text or "")[:20000]
+    lowered = text.lower()
+    found = set()
+    for pattern, canonical, literal, ambiguous in _skill_surfaces():
+        if literal not in (text if ambiguous else lowered):
+            continue
+        if pattern.search(text):
+            found.add(canonical)
+    return found
+
+
+def _title_phrases(title: str) -> set:
+    """Repeated multi-word title fragments ("technical writer", "data entry")."""
+    tokens = [t for t in re.findall(r"[a-z0-9][a-z0-9+#.\-]*", (title or "").lower())
+              if len(t) > 1]
+    phrases = set()
+    for size in (2, 3):
+        for index in range(len(tokens) - size + 1):
+            words = tokens[index:index + size]
+            if any(word in _SUGGESTION_STOPWORDS for word in words):
+                continue
+            phrases.add(" ".join(words))
+    return phrases
+
+
+def _description_phrases(description: str) -> set:
+    """Short bullet-like units from a dismissed JD, kept only if they look like a topic."""
+    from backend.requirements_extractor import key_phrase
+    from backend.skill_taxonomy import is_plausible_skill_phrase
+
+    text = (description or "")[:20000]
+    if not text:
+        return set()
+    units = re.split(r"[\n;•|]+|(?<=[.!?])\s+", text)
+    phrases = set()
+    for unit in units[:200]:
+        phrase = key_phrase(unit, max_words=4)
+        if phrase and is_plausible_skill_phrase(phrase):
+            phrases.add(" ".join(phrase.lower().split()))
+    return phrases
+
+
+def suggest_skip_topics(db, min_count: int = 2, limit: int = 8) -> List[dict]:
+    """Topics that recur across dismissed roles, offered as skip-topic candidates.
+
+    Counts are per dismissed *pattern*, not per mention, so one verbose JD cannot nominate a
+    topic on its own. Existing skip topics and excluded companies are filtered out.
+    """
+    from backend.database import DismissedJobPattern, get_user_preferences
+
+    rows = db.query(DismissedJobPattern).all()
+    if not rows:
+        return []
+
+    pref = get_user_preferences(db)
+    existing = {" ".join(t.lower().split()) for t in (pref.skip_topics or "").split(",") if t.strip()}
+    excluded = {" ".join(c.lower().split()) for c in (pref.excluded_companies or "").split(",") if c.strip()}
+
+    counts: Dict[str, int] = {}
+    kinds: Dict[str, str] = {}
+    for row in rows:
+        title = row.title or ""
+        description = row.description or ""
+        candidates = {(skill, "skill") for skill in _taxonomy_skills_in(f"{title}\n{description}")}
+        candidates |= {(phrase, "title") for phrase in _title_phrases(title)}
+        candidates |= {(phrase, "description") for phrase in _description_phrases(description)}
+        for topic, kind in candidates:
+            topic = " ".join(topic.lower().split())
+            if not topic or topic in existing or topic in excluded:
+                continue
+            counts[topic] = counts.get(topic, 0) + 1
+            kinds.setdefault(topic, kind)
+
+    ranked = sorted(
+        (topic for topic, count in counts.items() if count >= max(2, min_count)),
+        key=lambda topic: (-counts[topic], -len(topic.split()), topic),
+    )
+
+    suggestions: List[dict] = []
+    for topic in ranked:
+        # "technical writer" already covers "technical" when both have the same support.
+        if any(
+            counts[topic] == counts[chosen] and topic != chosen and f" {topic} " in f" {chosen} "
+            for chosen in (item["topic"] for item in suggestions)
+        ):
+            continue
+        suggestions.append({"topic": topic, "count": counts[topic], "kind": kinds[topic]})
+        if len(suggestions) >= limit:
+            break
+    return suggestions
+
+
 def adapt_answer_variables(
     answer_text: str,
     cached_question: str,

@@ -154,6 +154,7 @@ from backend.ai_helper import (
     generate_text,
     index_dismissed_job_pattern,
     retire_dismissed_job_pattern,
+    suggest_skip_topics,
     parse_resume_to_json,
 )
 from backend.chat_agent import CareerChatAgent
@@ -183,6 +184,7 @@ from backend.database import (
     DEFAULT_EXCLUDED_COMPANIES,
     ApplicationEvent,
     Company,
+    DismissedJobPattern,
     Job,
     OperationLog,
     Resume,
@@ -2637,6 +2639,17 @@ def get_preferences(db: Session = Depends(get_db)):
             .count()
         ),
     )
+
+
+@app.get("/api/preferences/skip-suggestions")
+def get_skip_topic_suggestions(db: Session = Depends(get_db)):
+    """Advisory skip topics derived from repeated dismissals; nothing is applied here."""
+    suggestions = suggest_skip_topics(db)
+    return {
+        "suggestions": suggestions,
+        "dismissed_count": db.query(DismissedJobPattern).count(),
+        "min_count": 2,
+    }
 
 
 @app.put("/api/preferences", response_model=UserPreferenceOut)

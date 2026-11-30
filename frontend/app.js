@@ -4272,9 +4272,45 @@ async function populateSettingsPanel() {
             document.getElementById("set-anthropic-status").innerText = s.anthropic_configured ? "(configured)" : "(not set)";
         }
     } catch (e) { /* settings endpoint optional */ }
+    loadSkipTopicSuggestions();
     loadGmailSection();
     loadEmbeddingSection();
     switchSettingsTab("preferences");
+}
+
+async function loadSkipTopicSuggestions() {
+    const box = document.getElementById("skip-topic-suggestions");
+    if (!box) return;
+    box.textContent = "";
+    try {
+        const res = await fetch(`${API_BASE}/api/preferences/skip-suggestions`);
+        if (!res.ok) return;
+        const suggestions = (await res.json()).suggestions || [];
+        if (!suggestions.length) return;
+        const label = document.createElement("span");
+        label.textContent = "Suggested from repeated dismissals: ";
+        box.appendChild(label);
+        suggestions.forEach(item => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "chip-btn";
+            btn.textContent = `${item.topic} (${item.count}) +`;
+            btn.title = "Add to skip topics";
+            btn.addEventListener("click", () => addSkipTopicSuggestion(item.topic));
+            box.appendChild(btn);
+        });
+    } catch (e) { /* suggestions are optional */ }
+}
+
+async function addSkipTopicSuggestion(topic) {
+    const el = document.getElementById("set-skip-topics");
+    if (!el) return;
+    const current = el.value.split(",").map(t => t.trim()).filter(t => t);
+    if (!current.some(t => t.toLowerCase() === topic.toLowerCase())) current.push(topic);
+    el.value = current.join(", ");
+    state.skipTopics = el.value;
+    await persistPreferencesToServer(undefined, undefined, el.value);
+    loadSkipTopicSuggestions();
 }
 
 async function loadEmbeddingSection() {

@@ -2508,3 +2508,21 @@ def test_a_new_scan_ignores_a_stale_stop_request(mock_recs, mock_alerts, mock_sa
 
     assert res.status_code == 200
     assert mock_alerts.called, "a stale stop must not skip the scan"
+
+
+def test_skip_suggestions_endpoint_is_advisory(db_session):
+    from backend.ai_helper import index_dismissed_job_pattern
+
+    for title in ("Platform Engineer", "Backend Engineer"):
+        index_dismissed_job_pattern(
+            job_title=title, job_description="Kubernetes.", db=db_session, company_name="Acme"
+        )
+    db_session.commit()
+
+    res = client.get("/api/preferences/skip-suggestions")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["min_count"] == 2
+    assert any(s["topic"] == "kubernetes" and s["count"] >= 2 for s in body["suggestions"])
+    # Nothing is written until the operator accepts a suggestion.
+    assert "kubernetes" not in (client.get("/api/preferences").json()["skip_topics"] or "")
