@@ -1680,6 +1680,41 @@ _GREETING_TAIL_RE = re.compile(
 )
 
 
+_DASH_SEGMENT_RE = re.compile(r"\s+[-–—]\s+")
+
+
+def _typed_dash_segments(text: str):
+    """``(company, role)`` from a dash-separated relay header.
+
+    Job boards write ``<notice> - <Company> - <Role> - <Team>``. Segments must *type* as a
+    company and a title before either is trusted, so ordinary prose with dashes is left alone.
+    """
+    segments = [s.strip() for s in _DASH_SEGMENT_RE.split(text or "") if s.strip()]
+    if len(segments) < 3:
+        return None, None
+    kinds = [classify_segment(segment) for segment in segments]
+    title_index = next((i for i, (kind, _) in enumerate(kinds) if kind == "title"), None)
+    if title_index is None:
+        return None, None
+    # The employer is the last company-typed segment *before* the title; a leading notice
+    # ("Interview invitation", "Application update") types as a company often enough that it
+    # must not win.
+    company_index = None
+    for index in range(title_index - 1, -1, -1):
+        kind, value = kinds[index]
+        if kind != "company":
+            continue
+        if re.search(r"\b(?:notification|invitation|application|interview|update|alert|status|"
+                     r"unpublished|reminder)\b", value, re.I):
+            continue
+        company_index = index
+        break
+    if company_index is None:
+        return None, None
+    titles = [value for kind, value in kinds[title_index:] if kind == "title"]
+    return kinds[company_index][1], " - ".join(titles)
+
+
 def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
     """Resolves a role title from an email, preferring the broad opportunity phrase regex.
 
@@ -1698,6 +1733,10 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
                 # ("for your interviews with Microsoft" is not a title).
                 if 3 <= len(title) <= 90 and looks_like_role(title):
                     return title
+
+    _dash_company, dash_role = _typed_dash_segments(subject)
+    if dash_role and looks_like_role(dash_role):
+        return dash_role
 
     for source in (subject, snippet):
         if not source:
@@ -1772,6 +1811,10 @@ def _employer_from_subject(subject: str) -> Optional[str]:
     card = parse_pipe_card(subject)
     if card and card.get("company"):
         return card["company"]
+
+    dash_company, _dash_role = _typed_dash_segments(subject)
+    if dash_company:
+        return dash_company
 
     # "<title> | <employer>" headers: the right-most segment that *types* as a company wins.
     # Typing is what stops "… | Remote" from being stored as an employer.

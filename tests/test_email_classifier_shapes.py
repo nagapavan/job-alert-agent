@@ -125,3 +125,30 @@ def test_the_query_is_unchanged_without_opt_ins(monkeypatch):
     monkeypatch.delenv("GMAIL_STATUS_LABELS", raising=False)
     monkeypatch.delenv("GMAIL_EXTRA_SENDERS", raising=False)
     assert "label:" not in build_status_query()
+
+
+def test_a_posting_closure_notice_is_a_rejection_that_names_an_application():
+    """The subject says "unpublished", the snippet says "your application": it is an outcome."""
+    out = classify_email(
+        "Unpublished Job Notification - Acme - Product Developer III - Backend Engineering",
+        "This is regarding your application for the posting - Acme - Product Developer III",
+        "hirist.tech <info@hirist.tech>",
+    )
+    assert out["category"] == "rejection"
+    assert "rejection.closure" in out["matched"]
+
+
+def test_a_bare_removed_posting_notice_without_an_application_is_not_an_outcome():
+    out = classify_email(
+        "Job posting removed - Acme - Product Developer III", "", "hirist.tech <info@hirist.tech>"
+    )
+    assert out["category"] != "rejection"
+
+
+def test_the_closure_subject_is_recognised_as_a_posting_closure():
+    from backend.main import _email_reports_posting_closure
+
+    assert _email_reports_posting_closure({
+        "subject": "Unpublished Job Notification - Acme - Product Developer III",
+        "snippet": "",
+    })

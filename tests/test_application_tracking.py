@@ -1234,3 +1234,54 @@ def test_probe_waits_before_requesting_when_the_pacer_allows():
     urls = [url for kind, url in pacer.events]
     assert all("boards-api.greenhouse.io" in url or "boards.greenhouse.io" in url for url in urls)
     assert ("wait", pacer.events[0][1]) in pacer.events
+
+
+def test_relay_uses_the_employer_the_header_extractor_typed(db_session):
+    """A dash-separated relay header names the employer before the relay patterns run."""
+    from backend.main import _employer_from_relay_email
+
+    ev = {
+        "company": "Acme",
+        "domain": "hirist.tech",
+        "sender": "hirist.tech <info@hirist.tech>",
+        "subject": "Unpublished Job Notification - Acme - Product Developer III",
+        "snippet": "",
+    }
+    assert _employer_from_relay_email(db_session, ev) == "Acme"
+
+
+def test_a_relay_name_is_not_trusted_as_the_employer(db_session):
+    from backend.main import _employer_from_relay_email
+
+    ev = {
+        "company": "Hirist",
+        "domain": "hirist.tech",
+        "sender": "hirist.tech <info@hirist.tech>",
+        "subject": "Application update",
+        "snippet": "",
+    }
+    assert _employer_from_relay_email(db_session, ev) != "Hirist"
+
+
+def test_an_unpublished_posting_notice_closes_the_tracked_application(db_session):
+    """The subject alone carries the closure cue; snippet truncation drops the body sentence."""
+    from backend.main import _apply_email_events_to_db
+
+    comp = Company(name="GlobexClosure", domain="globexclosure.com")
+    db_session.add(comp)
+    db_session.flush()
+    job = Job(company_id=comp.id, title="Product Developer III - Backend Engineering",
+              url="https://x/unpublished", status="Applied")
+    db_session.add(job)
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "GlobexClosure",
+        "role": "Product Developer III - Backend Engineering",
+        "event_type": "rejection", "confidence": 0.62,
+        "subject": "Unpublished Job Notification - GlobexClosure - Product Developer III - Backend Engineering",
+        "snippet": "This is regarding your application for the posting.",
+    }])
+    db_session.refresh(job)
+    assert job.status == "Closed"
+    assert job.rejected_at is None

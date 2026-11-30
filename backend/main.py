@@ -4498,6 +4498,9 @@ _EMAIL_POSTING_CLOSURE_CUES = (
     "no longer accepting applications", "posting is no longer available",
     "position is no longer available", "job has been closed", "application closed",
     "posting has closed", "has been filled and is no longer",
+    # A job board's "the posting was unpublished" notice: the application is closed, and the
+    # subject is often the only place the cue survives snippet truncation.
+    "unpublished job notification", "closed via other channel", "removed the job posting",
 )
 
 # Invitation-to-schedule wording. A confirmed "your interview is on <date>" mail is not here:
@@ -4724,10 +4727,18 @@ def _clean_relay_candidate(candidate: str) -> str:
 def _employer_from_relay_email(db, ev) -> Optional[str]:
     """Best-effort recovery of the hiring company from a relay-sent email.
 
-    Order: explicit subject patterns ("Application Successful: F5 - ..."), the relay's per-employer
-    local part (`salesforce@myworkday.com`), then any tracked company name mentioned in the email.
+    Order: an employer the header extractor already typed, explicit subject patterns
+    ("Application Successful: F5 - ..."), the relay's per-employer local part
+    (`salesforce@myworkday.com`), then any tracked company name mentioned in the email.
     """
     subject = ev.get("subject") or ""
+    # The header extractor's typed employer is trustworthy only when the mail actually names it;
+    # a relay's own SLD ("Mygreenhouse") must not shadow the employer in the subject.
+    declared = (ev.get("company") or "").strip()
+    if declared and not _is_aggregator_company(declared):
+        if re.search(rf"\b{re.escape(declared)}\b", f"{subject} {ev.get('snippet') or ''}", re.I):
+            return declared
+
     for pattern in _RELAY_EMPLOYER_PATTERNS:
         match = pattern.search(subject)
         if match:

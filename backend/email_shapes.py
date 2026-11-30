@@ -91,6 +91,18 @@ RULES: Sequence[Rule] = (
         query_terms=("regret", "not moving forward"),
     ),
     Rule(
+        # The posting was withdrawn/unpublished, not a rejection of the candidate: the app maps
+        # this to "Closed" when the mail says so. An application cue is required, because a bare
+        # "posting removed" notice about a saved job is not an outcome.
+        "rejection.closure", "rejection",
+        r"\b(?:unpublished job notification|position has been closed|posting has been closed|"
+        r"closed via other channel|removed the job posting|job posting (?:has|was) (?:closed|removed)|"
+        r"no longer accepting applications)\b",
+        priority=82, weight=0.9,
+        requires=(r"your application|application for the posting|you applied|application status",),
+        query_terms=("unpublished", "closed"),
+    ),
+    Rule(
         "offer.phrase", "offer",
         r"\b(?:offer letter|job offer|offer of employment|pleased to offer|delighted to offer|"
         r"would like to offer|we are offering|verbal offer|compensation package|offer for the "

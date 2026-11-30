@@ -1059,3 +1059,26 @@ def test_invitation_subject_keeps_the_role_and_drops_the_greeting():
     )
     assert extracted["role"] == "Principal Software Architect"
     assert extracted["location"] == "Hyderabad"
+
+
+def test_dash_separated_relay_header_resolves_employer_and_full_role():
+    """Job-board subjects read "<notice> - <Company> - <Role> - <Team>"."""
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Unpublished Job Notification - Acme - Product Developer III - Backend Engineering",
+        "This is regarding your application for the posting - Acme - Product Developer III - Backend Engineering",
+        "hirist.tech <info@hirist.tech>",
+    )
+    assert extracted["company"] == "Acme"
+    assert extracted["role"] == "Product Developer III - Backend Engineering"
+
+
+def test_a_leading_notice_segment_is_never_the_employer():
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Interview invitation - Globex - Staff Data Engineer", "", "recruiter@globex.test"
+    )
+    assert extracted["company"] == "Globex"
+    assert extracted["role"] == "Staff Data Engineer"
