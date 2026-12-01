@@ -255,6 +255,47 @@
     }
   }
 
+  // Location is a scoring/eligibility input, not decoration: without it the backend cannot judge
+  // work-mode fit. Prefer JSON-LD, then the job-scoped location nodes, then meta.
+  function extractJobLocation() {
+    try {
+      for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+        let obj;
+        try {
+          obj = JSON.parse(s.textContent || "null");
+        } catch (e) {
+          continue;
+        }
+        const nodes = Array.isArray(obj) ? obj : [obj];
+        for (const n of nodes) {
+          if (!n || String(n["@type"] || "").toLowerCase() !== "jobposting") continue;
+          const loc = _jsonLdLocation(n.jobLocation);
+          if (loc) return loc.slice(0, 120);
+        }
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    const selectors = [
+      '[data-testid*="location" i]',
+      '[class*="job-location" i]',
+      '[class*="jobLocation" i]',
+      '[id*="job-location" i]',
+      '[class*="location" i]',
+    ];
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isVisuallyHidden(el)) continue;
+        const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (text.length >= 2 && text.length <= 120 && !/^locations?$/i.test(text)) return text;
+      }
+    }
+    const meta = document.querySelector(
+      'meta[property="job:location"], meta[name="job:location"], meta[property="og:locality"]'
+    );
+    return meta ? (meta.getAttribute("content") || "").trim().slice(0, 120) : "";
+  }
+
   // LinkedIn replaced its job-detail DOM: JSON-LD JobPosting is no longer emitted and the
   // old `.jobs-description__content` class is gone. The stable, job-scoped hook is the
   // `JobDetails_AboutTheJob_<jobId>` id prefix, handled in the Tier-1 selector list below.
@@ -458,6 +499,7 @@
       company: company || "Target Company",
       description: description.slice(0, 15000),
       url: window.location.href,
+      location: extractJobLocation(),
       atsType: "custom",
     };
   }
@@ -706,6 +748,7 @@
       company: company || "Target Company",
       description: description,
       url: window.location.href,
+      location: extractJobLocation(),
       atsType: ats
     };
   }

@@ -30,7 +30,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-
+from backend.score_provenance import (
+    SCORING_VERSION,
+    looks_like_real_jd,
+    score_input_hash,
+)
 from backend import channel_status
 from backend import linkedin_scan_queue
 from backend.job_scoring import (  # noqa: F401 - re-exported for tests
@@ -85,6 +89,11 @@ def _apply_score_provenance(job_out: "JobOut", job: "Job", ctx: dict) -> "JobOut
     (decision on #56) so the existing feed is not retroactively marked degraded.
     """
     fingerprint = getattr(job, "scored_resume_fingerprint", None)
+    stored_hash = getattr(job, "score_input_hash", None)
+    active_fingerprint = ctx.get("active_fingerprint")
+    if stored_hash and active_fingerprint:
+        expected = score_input_hash(job.description or "", active_fingerprint)
+        job_out.score_input_stale = expected != stored_hash
     if not fingerprint:
         job_out.score_resume_state = "current"
         return job_out
@@ -860,6 +869,11 @@ class JobOut(BaseModel):
     score_resume_state: str = "current"
     score_resume_filename: Optional[str] = None
     score_resume_created_at: Optional[datetime.datetime] = None
+    # Provenance of the stored score: where the JD came from and whether the inputs it was
+    # computed from still match the row (JD text + resume version + scoring engine).
+    description_source: Optional[str] = None
+    score_input_hash: Optional[str] = None
+    score_input_stale: bool = False
     applied_at: Optional[datetime.datetime] = None
     interview_scheduled_at: Optional[datetime.datetime] = None
     rejected_at: Optional[datetime.datetime] = None
@@ -1019,6 +1033,30 @@ class MatchAnalyzeRequest(BaseModel):
     job_description: Optional[str] = Field(default="", max_length=20000)
     location: Optional[str] = Field(default="", max_length=255)
     resume_text: Optional[str] = Field(default=None, max_length=60000)
+    # Portal linkage: the extension resolves a tracked job first, then asks for the score to be
+    # written back to that row. Absent/False keeps the endpoint stateless for other callers.
+    job_id: Optional[int] = None
+    url: Optional[str] = Field(default="", max_length=512)
+    requisition_id: Optional[str] = Field(default="", max_length=64)
+    persist: bool = False
+
+
+class JobResolveRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=500)
+    company: Optional[str] = Field(default="", max_length=255)
+    url: Optional[str] = Field(default="", max_length=512)
+    requisition_id: Optional[str] = Field(default="", max_length=64)
+    location: Optional[str] = Field(default="", max_length=255)
+    description: Optional[str] = Field(default="", max_length=20000)
+    # Analysis links to an existing row only; the explicit "shortlist" action passes create=True.
+    create: bool = False
+
+
+class JobResolveResponse(BaseModel):
+    job_id: int
+    created: bool
+    matched_by: str
+    updated_fields: List[str] = Field(default_factory=list)
 
 
 class MatchAnalyzeResponse(BaseModel):
@@ -3893,6 +3931,56 @@ def career_copilot_chat(req: ChatAssistantRequest, db: Session = Depends(get_db)
         )
 
 
+def _persist_analysis_on_job(
+    db: Session,
+    job: Job,
+    payload: "MatchAnalyzeRequest",
+    description: str,
+    active_resume,
+    *,
+    score: float,
+    band: str,
+    recommendation: str,
+    strengths: List[str],
+    gaps: List[str],
+    partials: List[str],
+    method: str,
+    feedback: str,
+) -> None:
+    """Write a portal analysis back onto its tracked row, with input provenance.
+
+    Only a real job description is persisted: scoring an application-email body and storing it as
+    the row's score is exactly the mismatch this pass removes.
+    """
+    if not payload.persist or not looks_like_real_jd(description):
+        return
+    _merge_job_from_portal(
+        job,
+        url=payload.url or "",
+        requisition_id=payload.requisition_id or "",
+        location=payload.location or "",
+        description=description,
+    )
+    fingerprint = getattr(active_resume, "fingerprint", None) if active_resume else None
+    job.match_score = score
+    job.match_scored = True
+    job.score_method = method or SCORING_VERSION
+    job.match_scored_at = datetime.datetime.now(datetime.timezone.utc)
+    job.match_band = band
+    job.apply_recommendation = recommendation
+    job.match_strengths_json = json.dumps(strengths or [])
+    job.match_gaps_json = json.dumps(gaps or [])
+    job.match_partials_json = json.dumps(partials or [])
+    if active_resume is not None:
+        job.scored_resume_id = active_resume.id
+    if fingerprint:
+        job.scored_resume_fingerprint = fingerprint
+    job.score_input_hash = score_input_hash(description, fingerprint or "")
+    if feedback:
+        job.match_analysis = feedback
+    db.commit()
+
+
 @app.post("/api/match/analyze", response_model=MatchAnalyzeResponse)
 def analyze_job_match_endpoint(
     payload: MatchAnalyzeRequest, db: Session = Depends(get_db)
@@ -3965,6 +4053,21 @@ def analyze_job_match_endpoint(
         except Exception as ev_err:
             logger.debug(f"Resume evidence retrieval skipped: {ev_err}")
 
+    linked_job = None
+    if payload.job_id:
+        linked_job = db.query(Job).filter(Job.id == payload.job_id).first()
+    elif payload.persist:
+        linked_job, _created, _matched = _resolve_job_row(
+            db,
+            title=payload.job_title,
+            company=payload.company or "",
+            url=payload.url or "",
+            requisition_id=payload.requisition_id or "",
+            location=payload.location or "",
+            description=description,
+            create=False,
+        )
+
     try:
         det_match_details = _deterministic_match(
             db,
@@ -3980,7 +4083,7 @@ def analyze_job_match_endpoint(
         logger.warning(f"Deterministic match errored ({det_err}); using LLM analysis.")
         det_match_details = None
     if det_match_details:
-        return MatchAnalyzeResponse(
+        response = MatchAnalyzeResponse(
             match_score=det_match_details["score"],
             band=det_match_details["band"],
             apply_recommendation=det_match_details["recommendation"],
@@ -4002,6 +4105,26 @@ def analyze_job_match_endpoint(
             match_method=det_match_details["method"],
             score_method=det_match_details["score_method"],
         )
+        if linked_job is not None:
+            response.job_id = linked_job.id
+            _persist_analysis_on_job(
+                db,
+                linked_job,
+                payload,
+                description,
+                active_resume,
+                score=det_match_details["score"],
+                band=det_match_details["band"],
+                recommendation=det_match_details["recommendation"],
+                strengths=det_match_details["strengths"],
+                gaps=det_match_details["gaps"],
+                partials=det_match_details["partials"],
+                method=det_match_details["score_method"]
+                or det_match_details["method"]
+                or SCORING_VERSION,
+                feedback=det_match_details["feedback"],
+            )
+        return response
     logger.debug(
         "Deterministic classifier did not produce a match; falling back to LLM analysis."
     )
@@ -4044,7 +4167,7 @@ def analyze_job_match_endpoint(
         db, payload.job_title, payload.location, description
     )
 
-    return MatchAnalyzeResponse(
+    response = MatchAnalyzeResponse(
         match_score=match.score,
         strengths=strengths,
         gaps=gaps,
@@ -4062,6 +4185,24 @@ def analyze_job_match_endpoint(
         unverified=match.unverified,
         score_method=match.method,
     )
+    if linked_job is not None:
+        response.job_id = linked_job.id
+        _persist_analysis_on_job(
+            db,
+            linked_job,
+            payload,
+            description,
+            active_resume,
+            score=match.score,
+            band=match.band,
+            recommendation=match.apply_recommendation,
+            strengths=strengths,
+            gaps=gaps,
+            partials=partials,
+            method=match.method,
+            feedback=assessment.summary or "",
+        )
+    return response
 
 
 @app.post("/api/match/{job_id}/detailed-analysis")
@@ -4232,7 +4373,10 @@ def _title_tokens(title: str) -> set:
     return {
         _TITLE_TOKEN_SYNONYMS.get(t, t)
         for t in re.split(r"[^a-z0-9+#]+", (title or "").lower())
-        if t and t not in _TITLE_NOISE_TOKENS
+        if t
+        and t not in _TITLE_NOISE_TOKENS
+        # Requisition numbers embedded in a title ("(200061049)") are not title words.
+        and not (t.isdigit() and len(t) >= 5)
     }
 
 
@@ -4596,6 +4740,7 @@ def _ensure_tracked_job_for_email_event(db, ev):
         status="To Apply",
         requisition_id=requisition_id or None,
         requisition_source=_req_source or None,
+        description_source="email_snippet",
         match_score=0,
         match_scored=False,
         match_analysis=f"Tracked from Gmail: '{ev.get('subject', '')}'.",
@@ -6814,6 +6959,9 @@ def audit_job_score(
         job.match_gaps_json = json.dumps(g)
         job.match_partials_json = json.dumps(p)
         job.match_analysis = _match_analysis_text(result["assessment"], None)
+        job.score_input_hash = score_input_hash(
+            job.description or "", job.scored_resume_fingerprint or ""
+        )
         if record:
             record.applied = True
         db.commit()
@@ -6840,6 +6988,9 @@ def _apply_scoring_result(job: Job, result, provenance: dict) -> None:
     job.match_strengths_json = json.dumps(result.strengths)
     job.match_gaps_json = json.dumps(result.gaps)
     job.match_partials_json = json.dumps(result.partials)
+    job.score_input_hash = score_input_hash(
+        job.description or "", provenance.get("scored_resume_fingerprint") or ""
+    )
 
 
 @app.post("/api/jobs/{job_id}/rescore", response_model=JobOut)

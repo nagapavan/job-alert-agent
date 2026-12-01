@@ -322,8 +322,12 @@ class JobAgentRuntimeAdapter {
   // -------------------------------------------------------------
   // 1. Job Match Analysis
   // -------------------------------------------------------------
-  async analyzeJobMatch(jobTitle, company, jobDescription, resumeText) {
+  async analyzeJobMatch(jobTitle, company, jobDescription, resumeText, jobMeta = {}) {
     let backendError = null;
+    const location = String(jobMeta.location || "").trim();
+    const pageUrl = String(jobMeta.url || "").trim();
+    const requisitionId = String(jobMeta.requisitionId || "").trim();
+    let resolvedJobId = jobMeta.jobId || null;
     // Standalone mode is only meaningful once the on-device probe has settled: on a cold panel
     // "not probed yet" used to be indistinguishable from "unavailable" and failed without trying.
     if (!this.geminiNanoSession) {
@@ -344,6 +348,33 @@ class JobAgentRuntimeAdapter {
         // backend uses its authoritative active resume instead.
         const rawResume = typeof resumeText === "string" ? resumeText.trim() : "";
         const looksLikeResume = rawResume.length > 200 && !rawResume.startsWith("{");
+
+        // Link the live posting to its tracked row first. Inspection never creates a row;
+        // the explicit Shortlist action does that.
+        if (!resolvedJobId && (pageUrl || requisitionId)) {
+          try {
+            const resolveResp = await fetch(`${this.backendUrl}/api/jobs/resolve`, {
+              method: "POST",
+              headers: this.getAuthHeaders(),
+              body: JSON.stringify({
+                title: String(jobTitle || "").slice(0, 500),
+                company: String(company || "").slice(0, 255),
+                url: pageUrl.slice(0, 512),
+                requisition_id: requisitionId.slice(0, 64),
+                location: location.slice(0, 255),
+                description: String(jobDescription || "").slice(0, 15000),
+                create: false,
+              }),
+            });
+            if (resolveResp.ok) {
+              const resolved = await resolveResp.json();
+              resolvedJobId = resolved.job_id || null;
+            }
+          } catch (e) {
+            console.warn("Job resolve failed; analysis stays unlinked:", e);
+          }
+        }
+
         const resp = await fetch(`${this.backendUrl}/api/match/analyze`, {
           method: "POST",
           headers: this.getAuthHeaders(),
@@ -351,7 +382,12 @@ class JobAgentRuntimeAdapter {
             job_title: String(jobTitle || "").slice(0, 500),
             company: String(company || "").slice(0, 255),
             job_description: String(jobDescription || "").slice(0, 15000),
-            resume_text: looksLikeResume ? rawResume.slice(0, 50000) : null
+            location: location.slice(0, 255),
+            resume_text: looksLikeResume ? rawResume.slice(0, 50000) : null,
+            job_id: resolvedJobId || null,
+            url: pageUrl.slice(0, 512),
+            requisition_id: requisitionId.slice(0, 64),
+            persist: true,
           })
         });
         if (resp.ok) {
@@ -365,10 +401,13 @@ class JobAgentRuntimeAdapter {
               matchScore: score,
               analysis: this._formatMatchAnalysis(score, res),
               analysis_source: res.analysis_source || "llm",
-              job_id: res.job_id,
+              job_id: res.job_id || resolvedJobId || null,
               mode: "connected"
             };
           }
+        } else if (resp.status === 401) {
+          backendError = "Backend rejected the request (401). Add the API key from .api_key in the extension settings, then re-process.";
+          console.warn("Backend match analysis rejected the API key (401).");
         } else {
           backendError = `Backend returned HTTP ${resp.status}.`;
           console.warn(`Backend match analysis returned ${resp.status}; trying on-device.`);

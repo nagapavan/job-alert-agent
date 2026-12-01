@@ -179,6 +179,13 @@ class Job(Base):
     requisition_id = Column(String(64), nullable=True, index=True)
     requisition_source = Column(String(32), nullable=True)
 
+    # Where `description` came from. Application-status emails used to store the mail body as the
+    # description, which is not a JD and must not be scored as one.
+    description_source = Column(String(32), nullable=True)  # portal | email_snippet | manual | unknown
+    # Hash of (JD text + resume fingerprint + scoring version) that produced match_score. A
+    # mismatch means the stored score is stale even if the resume version is unchanged.
+    score_input_hash = Column(String(64), nullable=True)
+
     # True only when match_score came from a real AI analysis (vs. a source/baseline/saved default)
     match_scored = Column(Boolean, default=False)
     # Which scoring engine produced match_score (null for legacy/baseline scores) + when.
@@ -924,6 +931,19 @@ def _auto_migrate(engine) -> None:
                     )
                 if "requisition_source" not in col_names:
                     conn.execute(text("ALTER TABLE jobs ADD COLUMN requisition_source VARCHAR(32);"))
+                if "description_source" not in col_names:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN description_source VARCHAR(32);"))
+                    # Application-status mails stored the mail body as the description. Label those
+                    # rows so the UI can mark the score as "no JD" instead of comparing it to a
+                    # portal-scored posting.
+                    conn.execute(
+                        text(
+                            "UPDATE jobs SET description_source = 'email_snippet' "
+                            "WHERE source = 'Gmail Application' AND description_source IS NULL;"
+                        )
+                    )
+                if "score_input_hash" not in col_names:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN score_input_hash VARCHAR(64);"))
                 # Hot query paths (finding 9): URL-keyed dedupe on every ingested posting, an
                 # unbounded created_at ORDER BY, and company joins. create_all only builds these
                 # for a fresh database, so existing ones are migrated here.
