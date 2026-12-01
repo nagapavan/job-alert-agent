@@ -4562,6 +4562,11 @@ def _email_has_application_cue(ev) -> bool:
         "recruiter screen", "assessment", "offer", "offer letter", "next steps",
         "not moving forward", "regret", "was viewed", "screening", "scheduling",
         "availability", "code challenge", "technical screen",
+        # Scheduling mail often never says "application": it asks to confirm a screen or pick
+        # a slot. Without these it was classified as an interview and then silently dropped
+        # by this gate after being marked processed (2026-11-30).
+        "screen with", "confirm your screen", "your screen", "time slot",
+        "pick a time", "select a time", "schedule a time", "set up time",
     )
     return any(cue in text for cue in cues)
 
@@ -4771,7 +4776,32 @@ _RELAY_EMPLOYER_PATTERNS = (
     ),
     # Career-portal digests relayed by an ATS ("MyGreenhouse: New Jobs at Airbnb").
     re.compile(r"new\s+jobs?\s+at\s+([^-\u2013\u2014!\n.,]{2,40})", re.I),
+    # E-signature envelopes ("Docusign - <Employer> Offer Letter - <candidate>").
+    re.compile(
+        r"^\s*(?:docusign|adobe\s*sign|hellosign|dropbox\s*sign)\s*[-\u2013\u2014]\s*"
+        r"([^-\u2013\u2014]{2,60}?)\s+(?:offer|employment|agreement|contract|document)",
+        re.I,
+    ),
 )
+
+
+def _prefer_tracked_company(db, candidate: str) -> Optional[str]:
+    """Maps a legal-entity candidate ("Acme India Private Limited") onto the tracked brand.
+
+    The relay's subject names the employing entity, not necessarily the name the tracker uses,
+    so the longest tracked company contained in the candidate wins ("Acme").
+    """
+    text = (candidate or "").strip()
+    if len(text) < 4:
+        return None
+    best = ""
+    for company in db.query(Company).all():
+        name = (company.name or "").strip()
+        if len(name) < 4 or _is_aggregator_company(name):
+            continue
+        if re.search(rf"\b{re.escape(name)}\b", text, re.I) and len(name) > len(best):
+            best = name
+    return best or None
 
 
 def _is_relay_sender(ev) -> bool:
@@ -4809,10 +4839,19 @@ def _employer_from_relay_email(db, ev) -> Optional[str]:
     (`salesforce@myworkday.com`), then any tracked company name mentioned in the email.
     """
     subject = ev.get("subject") or ""
+    sender = ev.get("sender") or ""
+    # The relay's own brand ("Docusign", "Mygreenhouse") is not the employer even when it
+    # appears in the subject, so it must not satisfy the declared-employer check.
+    relay_domain = (ev.get("domain") or "").strip().lower()
+    relay_brand = relay_domain.split(".")[0] if relay_domain else ""
     # The header extractor's typed employer is trustworthy only when the mail actually names it;
     # a relay's own SLD ("Mygreenhouse") must not shadow the employer in the subject.
     declared = (ev.get("company") or "").strip()
-    if declared and not _is_aggregator_company(declared):
+    if (
+        declared
+        and not _is_aggregator_company(declared)
+        and declared.strip().lower() != relay_brand
+    ):
         if re.search(rf"\b{re.escape(declared)}\b", f"{subject} {ev.get('snippet') or ''}", re.I):
             return declared
 
@@ -4834,11 +4873,12 @@ def _employer_from_relay_email(db, ev) -> Optional[str]:
                         candidate = other
                         break
             if candidate and len(candidate) <= 40 and not _is_aggregator_company(candidate):
-                return candidate
+                # The subject names the legal entity; land on the tracked brand when it is
+                # contained in that name ("Acme India Private Limited" -> "Acme").
+                return _prefer_tracked_company(db, candidate) or candidate
 
     from sqlalchemy import func
 
-    sender = ev.get("sender") or ""
     if "@" in sender:
         local = sender.split("@", 1)[0].split("+")[0].strip()
         if len(local) >= 4 and not _is_aggregator_company(local):
@@ -4915,6 +4955,44 @@ def _req_source_of(ev) -> str:
     from backend.requisition import extract_requisition_id
 
     return extract_requisition_id(ev.get("subject") or "", ev.get("snippet") or "")[1]
+
+
+def _record_email_evidence_event(db, ev, job, subject: str) -> bool:
+    """Record a status mail that arrived but did not move the stage.
+
+    A screening invite that reaches an application already at Interview is still proof the
+    mail was collected; dropping it left the dossier's history incomplete. It is recorded as
+    evidence, never as a transition, and only once per (message, job): links upsert by
+    message id, so a re-processed mail must not append a second copy.
+    """
+    message_id = (ev.get("message_id") or "").strip()
+    if not message_id:
+        return False
+    existing_link = (
+        db.query(EmailApplicationLink)
+        .filter(
+            EmailApplicationLink.message_id == message_id,
+            EmailApplicationLink.job_id == job.id,
+        )
+        .first()
+    )
+    if existing_link is not None:
+        return False
+    received = (ev.get("received_at") or ev.get("date") or "").strip()
+    when = received[:10] if received else datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    source = (ev.get("sender") or ev.get("domain") or "email").strip()
+    desc = (
+        f"Mail {when} from {source}: stage stays {job.status} "
+        f"— '{subject}' (no stage change)"
+    )
+    db.add(
+        ApplicationEvent(
+            job_id=job.id,
+            event_type=f"email_{ev.get('event_type') or 'status'}",
+            description=desc,
+        )
+    )
+    return True
 
 
 def _apply_email_events_to_db(
@@ -5157,6 +5235,11 @@ def _apply_email_events_to_db(
                     "matched_by": match_info.get("matched_by") or "email",
                 }
             )
+
+        else:
+            # The mail is evidence but the application is already at or past that stage.
+            # Recording it keeps the history honest about what was collected.
+            _record_email_evidence_event(db, ev, matched_job, subj)
 
         # Attribution is a record, not a sentence: one row per message (unique), so the same mail
         # can never be attached to two applications and a correction is an update.
@@ -5505,6 +5588,13 @@ def _pending_candidate_jobs(db, company_name: str) -> List[Dict[str, Any]]:
         .limit(8)
         .all()
     )
+    # A mail without a role most likely belongs to the application furthest along, so the
+    # picker leads with the interview/offer rows instead of the newest discovery posting.
+    rank = {
+        "Offered": 0, "Interview": 1, "Interview Scheduling": 2,
+        "Screening": 3, "Applied": 4, "Shortlisted": 5, "To Apply": 6,
+    }
+    rows.sort(key=lambda job: (rank.get(job.status, 7), -job.id))
     return [
         {"id": job.id, "title": job.title, "status": job.status,
          "applied_at": job.applied_at.isoformat() if job.applied_at else ""}

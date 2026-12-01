@@ -1524,6 +1524,10 @@ _EMAIL_ATS_DOMAINS = {
     # their name is never the employer (a "Goodtime" application row was created this way).
     "goodtime.io", "modernloop.io", "calendly.com", "hirevue.com", "sparkhire.com",
     "vidcruiter.com", "paradox.ai", "eightfold.ai", "phenompeople.com",
+    # E-signature notifications ("<Vendor> - <Employer> Offer Letter"): the signing vendor is
+    # never the employer, and its own brand appears in the subject (a DocuSign envelope was
+    # filed as a DocuSign application). Only the e-sign domain, not the employer's own domain.
+    "docusign.net",
     # Enterprise recruiting clouds: <tenant>.cloud.oracle.com is an Oracle Recruiting tenant,
     # so the vendor would otherwise be filed as the employer (a JPMorgan mail became "Oracle").
     "cloud.oracle.com", "successfactors.com",
