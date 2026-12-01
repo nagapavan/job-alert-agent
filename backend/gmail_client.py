@@ -610,6 +610,11 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
         _SYNC_GATE.release()
 
 
+def _utc_today():
+    """Seam for the backfill-window arithmetic so date-dependent tests can pin the calendar."""
+    return datetime.now(timezone.utc).date()
+
+
 def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
                     state_out: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
@@ -787,7 +792,7 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
     matched = 0
     per_pass: Dict[str, int] = {}
     backfill_passes: Dict[str, bool] = {}
-    today = datetime.now(timezone.utc).date()
+    today = _utc_today()
     # The operator's own job/application labels, if any: a sender domain the allowlist cannot
     # know (an unknown employer) still reaches the classifier.
     configured_labels = [label.strip() for label in

@@ -5,6 +5,8 @@ Mail shapes are synthetic (Acme/Globex/Initech); no real message content is used
 
 from unittest.mock import MagicMock, patch
 
+from datetime import date
+
 from backend import gmail_client
 from backend.database import ProcessedEmail
 
@@ -124,6 +126,9 @@ def test_a_capped_pass_does_not_advance_the_watermark(
 ):
     """A pass that hit its cap has not seen the rest of the window, so the watermark must hold."""
     monkeypatch.setattr(gmail_client, "SYNC_STATE_FILE", tmp_path / "state.json")
+    # Pin the calendar: the window floor is derived from "today", so an unpinned test would
+    # start failing as soon as the wall clock moved past the date it was written on.
+    monkeypatch.setattr(gmail_client, "_utc_today", lambda: date(2026, 11, 30))
     # the mocked service returns exactly one message, so a cap of 1 is "hit the cap"
     monkeypatch.setattr(gmail_client, "STATUS_MAX_MESSAGES", 1)
     mock_settings.return_value = dict(SETTINGS)
