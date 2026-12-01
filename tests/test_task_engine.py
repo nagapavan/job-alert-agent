@@ -295,3 +295,23 @@ def test_sse_stream_ends_when_shutdown_wakes_subscribers():
 
     chunks = asyncio.run(consume())
     assert not any(chunk is None for chunk in chunks)
+
+
+def test_sse_stream_ends_on_the_first_shutdown_signal(monkeypatch):
+    """One Ctrl-C must close the stream; uvicorn only runs the lifespan shutdown afterwards."""
+    import asyncio
+
+    from backend import shutdown as shutdown_module
+    from backend.routers.tasks import task_events_sse
+
+    class _Request:
+        async def is_disconnected(self):
+            return False
+
+    monkeypatch.setattr(shutdown_module, "_signal_received", True)
+
+    async def consume():
+        response = await task_events_sse(_Request())
+        return [chunk async for chunk in response.body_iterator]
+
+    assert asyncio.run(consume()) == []

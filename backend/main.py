@@ -276,10 +276,68 @@ from backend.title_parser import (
     safe_company_name as _safe_company_name,
 )
 
-# Graceful shutdown is driven entirely by the ASGI lifespan (see `_lifespan` below). We
-# deliberately do NOT register our own signal handlers: uvicorn owns SIGTERM/SIGINT and calls the
-# lifespan on every exit path (--reload child, --workers, standalone). See backend/shutdown.py for
-# why.
+# Graceful shutdown is driven by the ASGI lifespan (see `_lifespan` below). uvicorn owns
+# SIGTERM/SIGINT, and we never replace its handler. `_install_shutdown_signal_hook` chains a
+# small wake-up in front of it because uvicorn waits for open connections *before* it sends the
+# lifespan shutdown event. See backend/shutdown.py for why replacing the handler broke --reload.
+
+
+_shutdown_signal_hook_installed = False
+
+
+def _uvicorn_owns_signal(handler) -> bool:
+    """True when ``handler`` is uvicorn's ``Server.handle_exit`` bound method."""
+    owner = getattr(handler, "__self__", None)
+    return (
+        getattr(handler, "__name__", "") == "handle_exit"
+        and type(owner).__module__.startswith("uvicorn")
+    )
+
+
+def _install_shutdown_signal_hook() -> None:
+    """Wake open SSE streams on the first SIGINT/SIGTERM, then let uvicorn handle it.
+
+    uvicorn's ``Server.shutdown`` waits for open connections *before* it sends the ASGI
+    lifespan shutdown, so a stream parked on its queue kept the first Ctrl-C waiting. A second
+    Ctrl-C set ``force_exit``, which cancelled the stream: uvicorn logged
+    ``Exception in ASGI application ... CancelledError`` and ``capture_signals`` re-raised the
+    signal as a KeyboardInterrupt.
+
+    The hook only records the signal (``note_shutdown_signal``) and then delegates to uvicorn's
+    handler, so uvicorn still owns the shutdown decision and every exit path (``--reload``
+    child, ``--workers``, standalone) is unchanged. Only installed when uvicorn's handler is the
+    active one, so tests and other servers are untouched.
+    """
+    global _shutdown_signal_hook_installed
+    if _shutdown_signal_hook_installed:
+        return
+    try:
+        import signal as signal_module
+        import threading
+
+        if threading.current_thread() is not threading.main_thread():
+            return
+
+        chained = {}
+        for sig in (signal_module.SIGINT, signal_module.SIGTERM):
+            handler = signal_module.getsignal(sig)
+            if _uvicorn_owns_signal(handler):
+                chained[sig] = handler
+        if not chained:
+            return
+
+        def _on_shutdown_signal(signum, frame):
+            from backend.shutdown import note_shutdown_signal
+
+            note_shutdown_signal()
+            chained[signum](signum, frame)
+
+        for sig in chained:
+            signal_module.signal(sig, _on_shutdown_signal)
+        _shutdown_signal_hook_installed = True
+        logger.debug("Shutdown signal hook installed ahead of uvicorn's handler.")
+    except (ValueError, OSError) as exc:
+        logger.debug(f"Shutdown signal hook not installed: {exc}")
 
 
 @asynccontextmanager
@@ -290,6 +348,7 @@ async def _lifespan(application):
     database, and the recovery step re-queues work only after the task engine is usable.
     """
     _bootstrap_runtime()
+    _install_shutdown_signal_hook()
     _startup_operation_log_maintenance()
     _recover_queued_linkedin_scans()
     try:
@@ -374,10 +433,10 @@ async def _graceful_shutdown_drain():
     (rather than inside a signal handler) keeps the event loop intact and lets the
     server/reloader parent survive and restart us.
 
-    Open SSE streams are woken first. uvicorn cancels request tasks after lifespan
-    shutdown, so a stream still parked on its queue surfaced that cancellation as
-    ``ERROR: Exception in ASGI application ... CancelledError`` on Ctrl-C. The brief
-    yield lets each response complete normally before the (bounded, blocking) drain.
+    Open SSE streams are woken first. This is the second line of defence: the signal hook
+    (``_install_shutdown_signal_hook``) already wakes them before uvicorn starts waiting, but
+    any stream that survived that window still needs the sentinel before the (bounded,
+    blocking) drain holds the loop. The brief yield lets each response complete normally.
     """
     try:
         from backend.task_engine import task_engine
