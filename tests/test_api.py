@@ -1499,6 +1499,36 @@ def test_user_preferences_roundtrip_and_feature_flags():
     )
 
 
+def test_user_ui_state_roundtrip_and_partial_merge():
+    """UI state (tracker columns/stage chips) persists server-side so it survives a port change,
+    a private window or another browser; a partial PUT must not drop the other key."""
+    upd = client.put(
+        "/api/preferences",
+        json={"ui": {"tracker_columns": ["Shortlisted", "Applied", "Applied", "  Closed "]}},
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["ui"]["tracker_columns"] == ["Shortlisted", "Applied", "Closed"]
+    # Partial update keeps the previously stored key.
+    upd = client.put("/api/preferences", json={"ui": {"tracker_statuses": ["Applied", 7, "Offered"]}})
+    assert upd.status_code == 200, upd.text
+    ui = upd.json()["ui"]
+    assert ui["tracker_columns"] == ["Shortlisted", "Applied", "Closed"]
+    assert ui["tracker_statuses"] == ["Applied", "Offered"]
+    # Unknown keys and non-list values are dropped rather than persisted.
+    upd = client.put("/api/preferences", json={"ui": {"theme": "dark", "tracker_columns": "Saved"}})
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["ui"] == {
+        "tracker_columns": ["Shortlisted", "Applied", "Closed"],
+        "tracker_statuses": ["Applied", "Offered"],
+    }
+    # Persisted across requests.
+    assert client.get("/api/preferences").json()["ui"]["tracker_columns"] == [
+        "Shortlisted",
+        "Applied",
+        "Closed",
+    ]
+
+
 def test_user_extra_skills_roundtrip_and_dedupe():
     """The user-owned extra-skills profile round-trips through /api/preferences and is
     normalized (dedupe + trim) so it can be merged on top of resume-extracted skills."""

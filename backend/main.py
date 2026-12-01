@@ -208,6 +208,7 @@ from backend.database import (
     get_db,
     get_feature_flags,
     get_scoring_config,
+    get_ui_state,
     get_user_preferences,
     has_consent,
     init_db,
@@ -2925,6 +2926,7 @@ class UserPreferenceIn(BaseModel):
     excluded_companies: Optional[str] = None
     skip_topics: Optional[str] = None
     extra_skills: Optional[List[str]] = None
+    ui: Optional[Dict[str, Any]] = None
 
 
 class UserPreferenceOut(BaseModel):
@@ -2945,7 +2947,36 @@ class UserPreferenceOut(BaseModel):
     excluded_companies: str = ""
     skip_topics: str = ""
     extra_skills: List[str] = []
+    ui: Dict[str, Any] = {}
     pending_email_applications: int = 0
+
+
+UI_STATE_LIST_KEYS = ("tracker_columns", "tracker_statuses")
+UI_STATE_MAX_ITEMS = 50
+UI_STATE_MAX_ITEM_LEN = 80
+
+
+def _normalize_ui_state(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Keeps only known UI state keys as deduped, length-capped string lists.
+
+    The client owns the allowed values (tracker column keys / stage names), so the server
+    only guards shape and size rather than duplicating that vocabulary.
+    """
+    clean: Dict[str, Any] = {}
+    for key in UI_STATE_LIST_KEYS:
+        values = raw.get(key)
+        if not isinstance(values, list):
+            continue
+        items: List[str] = []
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            token = value.strip()
+            if token and len(token) <= UI_STATE_MAX_ITEM_LEN and token not in items:
+                items.append(token)
+        clean[key] = items[:UI_STATE_MAX_ITEMS]
+    return clean
 
 
 def normalize_target_cities(raw: Optional[str]) -> str:
@@ -2988,6 +3019,7 @@ def get_preferences(db: Session = Depends(get_db)):
         else DEFAULT_EXCLUDED_COMPANIES,
         skip_topics=pref.skip_topics or "",
         extra_skills=get_extra_skills(pref),
+        ui=get_ui_state(db),
         pending_email_applications=(
             db.query(PendingEmailApplication)
             .filter(PendingEmailApplication.state == "pending")
@@ -3080,6 +3112,11 @@ def update_preferences(payload: UserPreferenceIn, db: Session = Depends(get_db))
         pref.skip_topics = ", ".join(dict.fromkeys(tokens))
     if payload.extra_skills is not None:
         pref.extra_skills_json = json.dumps(_normalize_extra_skills(payload.extra_skills))
+    if payload.ui is not None:
+        # Merge over the stored state so a partial update (e.g. only tracker_columns) keeps the rest.
+        current_ui = get_ui_state(db)
+        current_ui.update(_normalize_ui_state(payload.ui))
+        pref.ui_json = json.dumps(current_ui)
     db.commit()
     db.refresh(pref)
     return get_preferences(db=db)

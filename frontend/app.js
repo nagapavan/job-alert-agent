@@ -2442,6 +2442,7 @@ function persistTrackerStatuses() {
 function setTrackerStatuses(statuses) {
     state.trackerStatuses = statuses.map(normalizeTrackerStatus);
     persistTrackerStatuses();
+    persistTrackerUiState();
     renderTrackerChips();
     renderTrackerList();
 }
@@ -4669,6 +4670,7 @@ async function loadPreferencesFromServer() {
         if (data.country_hubs && Object.keys(data.country_hubs).length) {
             COUNTRIES_HUBS_DATA = data.country_hubs;
         }
+        applyTrackerUiState(data.ui || {});
         renderSimilarityThresholds(data.similarity_thresholds || {});
         applyFeatureFlags(data.features || {});
         initTargetPreferences();

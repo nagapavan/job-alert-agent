@@ -521,6 +521,7 @@ class UserPreference(Base):
     excluded_companies = Column(Text, default=DEFAULT_EXCLUDED_COMPANIES)  # comma-separated name/domain blocklist
     skip_topics = Column(Text, default="")  # comma-separated skill/keyword blocklist (titles + JDs)
     extra_skills_json = Column(Text, default="[]")  # user-owned skills added on top of resume-extracted ones (JSON list)
+    ui_json = Column(Text, default="{}")  # UI state (visible tracker columns/stage chips, ...) (JSON)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
 
@@ -636,6 +637,16 @@ def get_scoring_config(db) -> dict:
             except (TypeError, ValueError):
                 pass
     return config
+
+
+def get_ui_state(db) -> dict:
+    """Returns the persisted UI state (JSON-decoded; empty dict when unset/corrupt)."""
+    pref = get_user_preferences(db)
+    try:
+        stored = json.loads(pref.ui_json or "{}")
+    except Exception:
+        return {}
+    return stored if isinstance(stored, dict) else {}
 
 
 def get_consents(db) -> dict:
@@ -1030,6 +1041,8 @@ def _auto_migrate(engine) -> None:
                     conn.execute(text("ALTER TABLE user_preferences ADD COLUMN skip_topics TEXT DEFAULT '';"))
                 if "extra_skills_json" not in col_names:
                     conn.execute(text("ALTER TABLE user_preferences ADD COLUMN extra_skills_json TEXT DEFAULT '[]';"))
+                if "ui_json" not in col_names:
+                    conn.execute(text("ALTER TABLE user_preferences ADD COLUMN ui_json TEXT DEFAULT '{}';"))
         except Exception as mig_err:
             logger.error(f"Schema auto-migration failed for table 'user_preferences': {mig_err}")
 
