@@ -4989,14 +4989,23 @@ _RELAY_EMPLOYER_PATTERNS = (
 )
 
 
+_LEGAL_ENTITY_SUFFIX = re.compile(
+    r"\b(?:private\s+limited|pvt\.?\s+ltd\.?|limited|ltd\.?|llc|inc\.?|incorporated|"
+    r"corp\.?|corporation|gmbh|plc|s\.a\.|b\.v\.)\b",
+    re.I,
+)
+
+
 def _prefer_tracked_company(db, candidate: str) -> Optional[str]:
     """Maps a legal-entity candidate ("Acme India Private Limited") onto the tracked brand.
 
     The relay's subject names the employing entity, not necessarily the name the tracker uses,
-    so the longest tracked company contained in the candidate wins ("Acme").
+    so the longest tracked company contained in the candidate wins ("Acme"). Only a registered
+    legal name needs this: a plain brand from a subject pattern is already the employer, and
+    skipping the scan keeps the subject patterns from touching the database at all.
     """
     text = (candidate or "").strip()
-    if len(text) < 4:
+    if len(text) < 4 or not _LEGAL_ENTITY_SUFFIX.search(text):
         return None
     best = ""
     for company in db.query(Company).all():
