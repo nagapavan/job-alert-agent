@@ -3656,6 +3656,8 @@ function openJobDetailsModal(jobId) {
     loadJobSkillsAlignment(job.id, seq);
     loadJobHiringTeam(job.id, seq);
     loadJobActivity(job.id, seq);
+    loadJobWorkflow(job.id, seq);
+    loadCompanyBrief(job, seq);
 
     // Reset active tab to Match
     const firstTabBtn = document.querySelector('.modal-tab-btn[data-tab="match"]');
@@ -3814,6 +3816,224 @@ function renderJobEvidence(latestEvent, totalCount) {
 
     const tabBtn = document.querySelector('.modal-tab-btn[data-tab="activity"]');
     if (tabBtn && totalCount) tabBtn.innerText = `🕑 Activity (${totalCount})`;
+}
+
+// -------------------------------------------------------------
+// Application Workflow (stage rail + transition accordion)
+// -------------------------------------------------------------
+function _formatWorkflowDate(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    if (isNaN(date.getTime())) return "";
+    return date.toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
+}
+
+function renderWorkflow(stagesEl, transitionsEl, data) {
+    const stages = data.stages || [];
+    const currentIndex = stages.findIndex(stage => stage.state === "current");
+    const currentName = data.current_status || "Unknown";
+    const terminalBanner = data.is_terminal
+        ? `<div class="workflow-terminal">Application ended as <strong>${escapeHTML(currentName)}</strong>.</div>`
+        : "";
+
+    stagesEl.innerHTML = terminalBanner + stages.map((stage, index) => {
+        const date = _formatWorkflowDate(stage.reached_at);
+        const node = stage.state === "done"
+            ? "✓"
+            : stage.state === "current"
+                ? "●"
+                : stage.state === "skipped"
+                    ? "–"
+                    : String(index + 1);
+        const meta = date
+            ? escapeHTML(date)
+            : stage.state === "skipped"
+                ? "No recorded step"
+                : "";
+        return `
+            <div class="workflow-stage ${escapeHTML(stage.state)}">
+                <div class="workflow-node">${node}</div>
+                <div class="workflow-stage-body">
+                    <span class="workflow-stage-name">${escapeHTML(stage.name)}</span>
+                    ${meta ? `<span class="workflow-stage-date">${meta}</span>` : ""}
+                </div>
+            </div>
+        `;
+    }).join("");
+
+    const transitions = data.transitions || [];
+    if (!transitions.length) {
+        transitionsEl.innerHTML = `
+            <p class="workflow-empty">No stage changes recorded yet. The current stage is
+                <strong>${escapeHTML(currentName)}</strong>${currentIndex >= 0 ? "" : " (a terminal state)"}.</p>
+        `;
+        return;
+    }
+
+    transitionsEl.innerHTML = transitions.map((transition, index) => {
+        const from = transition["from"] || "Unknown";
+        const when = transition.timestamp ? new Date(transition.timestamp).toLocaleString() : "";
+        return `
+            <details class="workflow-transition" ${index === 0 ? "open" : ""}>
+                <summary>
+                    <span class="workflow-transition-move">
+                        <span class="workflow-chip ${_workflowChipClass(from)}">${escapeHTML(from)}</span>
+                        <span class="workflow-arrow">→</span>
+                        <span class="workflow-chip ${_workflowChipClass(transition["to"])}">${escapeHTML(transition["to"])}</span>
+                    </span>
+                    <span class="workflow-transition-meta">${escapeHTML(transition.source)}${when ? ` · ${escapeHTML(when)}` : ""}</span>
+                </summary>
+                <p class="workflow-transition-desc">${escapeHTML(transition.description || "")}</p>
+            </details>
+        `;
+    }).join("");
+}
+
+function _workflowChipClass(status) {
+    if (!status) return "neutral";
+    if (["Rejected", "Closed", "Withdrawn", "Not Interested"].includes(status)) return "negative";
+    if (status === "Offered") return "positive";
+    return "neutral";
+}
+
+async function loadJobWorkflow(jobId, seq = null) {
+    const stagesEl = document.getElementById("modal-workflow-stages");
+    const transitionsEl = document.getElementById("modal-workflow-transitions");
+    if (!stagesEl || !transitionsEl || !jobId) return;
+    stagesEl.innerHTML = '<span style="font-size:12px; color:var(--text-dim);">Loading workflow…</span>';
+    transitionsEl.innerHTML = "";
+
+    try {
+        const res = await fetch(`${API_BASE}/api/jobs/${jobId}/workflow`);
+        if (!res.ok) throw new Error("Failed to load workflow");
+        const data = await res.json();
+        if (seq !== null && seq !== modalLoadSeq) return;
+        renderWorkflow(stagesEl, transitionsEl, data);
+    } catch (e) {
+        if (seq !== null && seq !== modalLoadSeq) return;
+        stagesEl.innerHTML = '<span style="font-size:12px; color:var(--text-dim);">Could not load the application workflow.</span>';
+    }
+}
+
+// -------------------------------------------------------------
+// Company Brief (reuses the intel already stored on the company)
+// -------------------------------------------------------------
+const COMPANY_BRIEF_FIELDS = [
+    { key: "recent_news", label: "📰 Recent News" },
+    { key: "market_position", label: "🏢 Market Position" },
+    { key: "talking_points", label: "💡 Talking Points" },
+    { key: "salary_insights", label: "💰 Salary Insights" },
+    { key: "hiring_process", label: "🧭 Hiring Process" },
+    { key: "reviews_summary", label: "⭐ Reviews" },
+];
+
+function _companyBriefValue(company, key) {
+    const raw = company && company[key] ? String(company[key]).trim() : "";
+    if (!valueIsUsefulIntel(raw)) return "";
+    return raw;
+}
+
+function valueIsUsefulIntel(raw) {
+    return Boolean(raw) && !/^not found in sources\.?$/i.test(raw);
+}
+
+function renderCompanyBrief(company) {
+    const container = document.getElementById("modal-company-brief");
+    if (!container) return;
+
+    if (!company) {
+        container.innerHTML = `
+            <div class="company-brief-empty">
+                <div class="empty-icon">🏢</div>
+                <p>No company record is linked to this job yet, so there is no brief to show.</p>
+            </div>
+        `;
+        return;
+    }
+
+    const description = _companyBriefValue(company, "description");
+    const blocks = COMPANY_BRIEF_FIELDS
+        .map(field => ({ ...field, value: _companyBriefValue(company, field.key) }))
+        .filter(field => field.value);
+
+    if (!description && !blocks.length) {
+        container.innerHTML = `
+            <div class="company-brief-empty">
+                <div class="empty-icon">🏢</div>
+                <p>No company brief available for <strong>${escapeHTML(company.name)}</strong> yet.
+                    Use <strong>🔄 Refresh Intel</strong> to research it.</p>
+            </div>
+        `;
+        return;
+    }
+
+    const initial = (company.name || "C").charAt(0).toUpperCase();
+    container.innerHTML = `
+        <div class="company-brief-head">
+            <div class="company-logo-avatar">${escapeHTML(initial)}</div>
+            <div class="company-brief-identity">
+                <h4>${escapeHTML(company.name)}</h4>
+                ${company.domain ? `<a href="https://${escapeHTML(company.domain)}" target="_blank" rel="noopener">🌐 ${escapeHTML(company.domain)}</a>` : ""}
+            </div>
+            ${company.careers_url ? `<a href="${escapeHTML(company.careers_url)}" target="_blank" rel="noopener" class="portal-badge">Careers Portal ↗</a>` : ""}
+        </div>
+        ${description ? `<p class="company-brief-desc">${escapeHTML(description)}</p>` : ""}
+        ${blocks.length ? `
+            <div class="company-brief-grid">
+                ${blocks.map(field => `
+                    <div class="intel-block">
+                        <span class="intel-label">${field.label}</span>
+                        <p class="intel-val">${escapeHTML(field.value)}</p>
+                    </div>
+                `).join("")}
+            </div>
+        ` : ""}
+    `;
+}
+
+async function loadCompanyBrief(job, seq = null) {
+    const container = document.getElementById("modal-company-brief");
+    if (!container || !job) return;
+    const companyId = job.company_id;
+    if (!companyId) {
+        renderCompanyBrief(null);
+        return;
+    }
+
+    let company = state.companies.find(c => c.id === companyId) || null;
+    if (!company) {
+        container.innerHTML = '<span style="font-size:12px; color:var(--text-dim);">Loading company brief…</span>';
+        try {
+            const res = await fetch(`${API_BASE}/api/companies/${companyId}`);
+            if (!res.ok) throw new Error("Failed to load company");
+            company = await res.json();
+            if (seq !== null && seq !== modalLoadSeq) return;
+            state.companies.push(company);
+        } catch (e) {
+            if (seq !== null && seq !== modalLoadSeq) return;
+            container.innerHTML = '<span style="font-size:12px; color:var(--text-dim);">Could not load the company brief.</span>';
+            return;
+        }
+    }
+    renderCompanyBrief(company);
+}
+
+async function refreshCompanyBrief() {
+    const job = state.activeJobModal;
+    if (!job || !job.company_id) return;
+    showToast("Refreshing company intelligence from live web...");
+    try {
+        const res = await fetch(`${API_BASE}/api/companies/${job.company_id}/refresh-intel`, { method: "POST" });
+        if (!res.ok) throw new Error("Refresh failed");
+        const company = await res.json();
+        const index = state.companies.findIndex(c => c.id === company.id);
+        if (index >= 0) state.companies[index] = company;
+        else state.companies.push(company);
+        renderCompanyBrief(company);
+        showToast("Company intelligence updated!");
+    } catch (e) {
+        showToast("⚠️ Could not refresh company intelligence: " + e.message);
+    }
 }
 
 async function loadJobHiringTeam(jobId, seq = null) {

@@ -206,6 +206,7 @@ from backend.database import (
 )
 from backend.llm_queue import LLMPriority
 from backend.matchers import check_title_match
+from backend.workflow import build_workflow
 from backend.match_scoring import ScoringConfig
 from backend.observability import sanitize_log_details, setup_observability  # noqa: F401 - re-exported for tests
 from backend.parser import (
@@ -808,6 +809,31 @@ class ApplicationEventOut(BaseModel):
     timestamp: datetime.datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WorkflowStageOut(BaseModel):
+    name: str
+    state: str  # current | done | upcoming
+    reached_at: Optional[datetime.datetime] = None
+
+
+class WorkflowTransitionOut(BaseModel):
+    id: Optional[int] = None
+    timestamp: Optional[datetime.datetime] = None
+    from_status: Optional[str] = Field(default=None, alias="from")
+    to_status: str = Field(alias="to")
+    event_type: Optional[str] = None
+    source: str
+    description: str
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class JobWorkflowOut(BaseModel):
+    current_status: str
+    is_terminal: bool
+    stages: List[WorkflowStageOut]
+    transitions: List[WorkflowTransitionOut]
 
 
 class ResumeOut(BaseModel):
@@ -2227,6 +2253,21 @@ def get_job_events(job_id: int, db: Session = Depends(get_db)):
         .order_by(ApplicationEvent.timestamp.desc())
         .all()
     )
+
+
+@app.get("/api/jobs/{job_id}/workflow", response_model=JobWorkflowOut)
+def get_job_workflow(job_id: int, db: Session = Depends(get_db)):
+    """Stage-by-stage pipeline view derived from the job's recorded events."""
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    events = (
+        db.query(ApplicationEvent)
+        .filter(ApplicationEvent.job_id == job_id)
+        .order_by(ApplicationEvent.timestamp.asc())
+        .all()
+    )
+    return build_workflow(job, events)
 
 
 @app.post(

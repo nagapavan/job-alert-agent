@@ -10,7 +10,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="icon"
         href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💼</text></svg>">
-    <link rel="stylesheet" href="styles.css?v=20261117_9.1">
+    <link rel="stylesheet" href="styles.css?v=20261130_1">
 </head>
 
 <body>
@@ -1551,6 +1551,8 @@
             <!-- Modal Navigation Tabs -->
             <div class="modal-tabs">
                 <button class="modal-tab-btn active" data-tab="match">AI Match Score</button>
+                <button class="modal-tab-btn" data-tab="workflow">🔀 Workflow</button>
+                <button class="modal-tab-btn" data-tab="company-brief">🏢 Company Brief</button>
                 <button class="modal-tab-btn" data-tab="hiring-team">👥 Hiring Team</button>
                 <button class="modal-tab-btn" data-tab="activity">🕑 Activity</button>
                 <button class="modal-tab-btn" data-tab="cover-letter">Cover Letter</button>
@@ -1679,6 +1681,32 @@
                     </div>
 
                     <div class="analysis-box" id="modal-analysis-details"></div>
+                </div>
+
+                <!-- Tab: Application Workflow -->
+                <div id="tab-workflow" class="modal-tab-content">
+                    <div class="tab-action-bar">
+                        <p class="tab-tip">Where this application stands, and how it moved between stages.</p>
+                        <button class="btn btn-sm btn-outline" onclick="loadJobWorkflow(state.activeJobModal?.id)">🔄
+                            Refresh</button>
+                    </div>
+                    <div id="modal-workflow-stages" class="workflow-stages">
+                        <!-- Populated dynamically -->
+                    </div>
+                    <div id="modal-workflow-transitions" class="workflow-transitions">
+                        <!-- Populated dynamically -->
+                    </div>
+                </div>
+
+                <!-- Tab: Company Brief -->
+                <div id="tab-company-brief" class="modal-tab-content">
+                    <div class="tab-action-bar">
+                        <p class="tab-tip">What the company does, how it is positioned, and what to talk about.</p>
+                        <button class="btn btn-sm btn-outline" onclick="refreshCompanyBrief()">🔄 Refresh Intel</button>
+                    </div>
+                    <div id="modal-company-brief" class="company-brief">
+                        <!-- Populated dynamically -->
+                    </div>
                 </div>
 
                 <!-- Tab: Hiring Team & Key Contacts -->
@@ -2353,7 +2381,7 @@
     <div id="toast" class="toast hidden"></div>
 
     <script src="fetch-timeout.js?v=20261113_1"></script>
-    <script src="app.js?v=20261117_9.0"></script>
+    <script src="app.js?v=20261130_1"></script>
 </body>
 
 </html>
