@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import json
 import logging
@@ -294,7 +295,7 @@ async def _lifespan(application):
     try:
         yield
     finally:
-        _graceful_shutdown_drain()
+        await _graceful_shutdown_drain()
 
 
 app = FastAPI(
@@ -365,14 +366,27 @@ def _recover_queued_linkedin_scans():
         logger.debug(f"Startup LinkedIn queue recovery skipped: {e}")
 
 
-def _graceful_shutdown_drain():
+async def _graceful_shutdown_drain():
     """Drain background work on server shutdown (SIGTERM/SIGINT/reload).
 
     The ASGI server drives this on its own graceful-exit path, so it fires identically
     for `--reload` children, `--workers`, and standalone runs. Doing the drain here
     (rather than inside a signal handler) keeps the event loop intact and lets the
     server/reloader parent survive and restart us.
+
+    Open SSE streams are woken first. uvicorn cancels request tasks after lifespan
+    shutdown, so a stream still parked on its queue surfaced that cancellation as
+    ``ERROR: Exception in ASGI application ... CancelledError`` on Ctrl-C. The brief
+    yield lets each response complete normally before the (bounded, blocking) drain.
     """
+    try:
+        from backend.task_engine import task_engine
+
+        task_engine.close_subscribers()
+        await asyncio.sleep(0.15)
+    except Exception as e:
+        logger.warning(f"Graceful shutdown: closing SSE streams failed: {e}")
+
     try:
         from backend.shutdown import run_shutdown
 

@@ -256,3 +256,42 @@ class TestEventStreamBinding:
             "broadcast failed" in record.getMessage().lower()
             for record in caplog.records
         )
+
+
+class TestShutdownWakesSubscribers:
+    def test_close_subscribers_puts_a_none_sentinel(self):
+        """A parked SSE stream must be woken so its response ends before loop teardown."""
+        import asyncio
+
+        engine = BackgroundTaskEngine(max_concurrent_tasks=1)
+        queue = asyncio.Queue()
+        engine.register_subscriber(queue)
+        engine.close_subscribers()
+        assert queue.get_nowait() is None
+
+    def test_close_subscribers_tolerates_dead_queues(self):
+        engine = BackgroundTaskEngine(max_concurrent_tasks=1)
+        closed = MagicMock()
+        closed.put_nowait.side_effect = RuntimeError("queue closed")
+        engine.register_subscriber(closed)
+        engine.close_subscribers()  # must not raise
+
+
+def test_sse_stream_ends_when_shutdown_wakes_subscribers():
+    """The endpoint must terminate its stream on the shutdown sentinel, not on cancellation."""
+    import asyncio
+
+    from backend.routers.tasks import task_events_sse
+    from backend.task_engine import task_engine
+
+    class _Request:
+        async def is_disconnected(self):
+            return False
+
+    async def consume():
+        response = await task_events_sse(_Request())
+        task_engine.close_subscribers()
+        return [chunk async for chunk in response.body_iterator]
+
+    chunks = asyncio.run(consume())
+    assert not any(chunk is None for chunk in chunks)

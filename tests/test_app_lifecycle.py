@@ -73,9 +73,10 @@ def test_the_lifespan_runs_startup_then_drain(monkeypatch):
     monkeypatch.setattr(
         main_module, "_recover_queued_linkedin_scans", lambda: calls.append("recover")
     )
-    monkeypatch.setattr(
-        main_module, "_graceful_shutdown_drain", lambda: calls.append("drain")
-    )
+    async def fake_drain():
+        calls.append("drain")
+
+    monkeypatch.setattr(main_module, "_graceful_shutdown_drain", fake_drain)
 
     async def run():
         async with main_module._lifespan(main_module.app):

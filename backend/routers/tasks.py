@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from backend.llm_queue import llm_queue
 from backend.scheduler import ScheduledJobConfig, scheduler
+from backend.shutdown import is_shutting_down
 from backend.task_engine import TaskProgress, task_engine
 
 router = APIRouter(tags=["tasks"])
@@ -50,11 +51,15 @@ async def task_events_sse(request: Request):
                 yield f"data: {task_prog.model_dump_json()}\n\n"
 
             while True:
-                if await request.is_disconnected():
+                if is_shutting_down() or await request.is_disconnected():
                     break
                 try:
-                    # Wait for next event or heartbeat
+                    # Wait for next event or heartbeat. ``None`` is the shutdown sentinel
+                    # from task_engine.close_subscribers(); ending the stream normally here
+                    # is what keeps Ctrl-C from logging a CancelledError.
                     event_data = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if event_data is None:
+                        break
                     yield f"data: {event_data}\n\n"
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
