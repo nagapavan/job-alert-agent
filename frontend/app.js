@@ -257,22 +257,54 @@ function initEventListeners() {
     }
 
     if (searchInput) searchInput.addEventListener("input", applyJobFilters);
-    if (statusFilter) statusFilter.addEventListener("change", applyJobFilters);
     if (scoreFilter) scoreFilter.addEventListener("change", applyJobFilters);
 
-    // 5. Tracker stage chips (multi-select)
-    const trackerChips = document.getElementById("tracker-status-chips");
-    if (trackerChips) {
-        trackerChips.addEventListener("click", (event) => {
-            const chip = event.target.closest(".status-chip");
-            if (chip) toggleTrackerStatus(chip.getAttribute("data-status"));
+    // 5. Tracker board: drag a card between stage columns to change its status.
+    const trackerBoard = document.getElementById("tracker-list");
+    if (trackerBoard) {
+        trackerBoard.addEventListener("dragstart", (event) => {
+            const card = event.target.closest(".tracker-card");
+            if (!card) return;
+            state.trackerDraggingId = Number(card.dataset.jobId);
+            card.classList.add("dragging");
+            if (event.dataTransfer) {
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", card.dataset.jobId);
+            }
+        });
+        trackerBoard.addEventListener("dragend", (event) => {
+            const card = event.target.closest(".tracker-card");
+            if (card) card.classList.remove("dragging");
+            state.trackerDraggingId = null;
+            trackerBoard.querySelectorAll(".tracker-column.drag-over")
+                .forEach(col => col.classList.remove("drag-over"));
+        });
+        trackerBoard.addEventListener("dragover", (event) => {
+            const col = event.target.closest(".tracker-column");
+            if (!col) return;
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+            trackerBoard.querySelectorAll(".tracker-column.drag-over").forEach(other => {
+                if (other !== col) other.classList.remove("drag-over");
+            });
+            col.classList.add("drag-over");
+        });
+        trackerBoard.addEventListener("dragleave", (event) => {
+            const col = event.target.closest(".tracker-column");
+            if (col && !col.contains(event.relatedTarget)) col.classList.remove("drag-over");
+        });
+        trackerBoard.addEventListener("drop", (event) => {
+            const col = event.target.closest(".tracker-column");
+            if (!col) return;
+            event.preventDefault();
+            col.classList.remove("drag-over");
+            const jobId = Number((event.dataTransfer && event.dataTransfer.getData("text/plain")) || state.trackerDraggingId);
+            const newStatus = col.getAttribute("data-drop-status");
+            if (!jobId || !newStatus) return;
+            state.trackerDragEndedAt = Date.now();
+            updateJobStatus(jobId, newStatus, null);
         });
     }
-    const trackerChipsAll = document.getElementById("tracker-chips-all");
-    if (trackerChipsAll) trackerChipsAll.addEventListener("click", () => setTrackerStatuses(trackerChipStatuses()));
-    const trackerChipsClear = document.getElementById("tracker-chips-clear");
-    if (trackerChipsClear) trackerChipsClear.addEventListener("click", () => setTrackerStatuses([]));
-    renderTrackerChips();
 
     // 6. Modal Drawer Clipboard Buttons
     const copyCoverBtn = document.getElementById("copy-cover-letter-btn");
@@ -1491,7 +1523,7 @@ async function fetchJobs() {
         // The tracker reads state.jobs directly, so refresh it when it is the visible section.
         const trackerSection = document.getElementById("tracker-section");
         if (trackerSection && !trackerSection.classList.contains("hidden")) {
-            renderTrackerList();
+            refreshTrackerIfVisible();
         }
     } catch (e) {
         console.error("Failed to fetch jobs", e);
@@ -2389,91 +2421,271 @@ function toggleTrackerStatus(status) {
     setTrackerStatuses(selected);
 }
 
-function renderTrackerList() {
-    const listEl = document.getElementById("tracker-list");
-    renderTrackerChipCounts();
+const TRACKER_COLUMNS = [
+    { key: "Shortlisted", label: "Saved", statuses: ["Shortlisted", "Saved"] },
+    { key: "Applied", label: "Applied", statuses: ["Applied"] },
+    { key: "Screening", label: "Screening", statuses: ["Screening"] },
+    { key: "Interview", label: "Interviewing", statuses: ["Interview", "Interview Scheduling"] },
+    { key: "Offered", label: "Offer", statuses: ["Offered"] },
+    { key: "Rejected", label: "Rejected", statuses: ["Rejected"] },
+    { key: "Closed", label: "Closed", statuses: ["Closed", "Withdrawn"] },
+];
+const TRACKER_COLUMNS_KEY = "job_agent_tracker_columns";
+const TRACKER_COLUMNS_VERSION_KEY = "job_agent_tracker_columns_v2";
 
-    const active = new Set(state.trackerStatuses.map(normalizeTrackerStatus));
-    const filtered = state.jobs.filter(j => active.has(normalizeTrackerStatus(j.status)));
+function loadTrackerColumns() {
+    try {
+        const raw = JSON.parse(localStorage.getItem(TRACKER_COLUMNS_KEY) || "null");
+        if (Array.isArray(raw) && raw.length) {
+            // One-time migration: Rejected used to be folded into Closed. Add it to saved
+            // selections once, then respect the operator's choice afterwards.
+            if (!localStorage.getItem(TRACKER_COLUMNS_VERSION_KEY)) {
+                if (!raw.includes("Rejected")) raw.push("Rejected");
+                localStorage.setItem(TRACKER_COLUMNS_KEY, JSON.stringify(raw));
+                localStorage.setItem(TRACKER_COLUMNS_VERSION_KEY, "1");
+            }
+            return raw;
+        }
+    } catch (e) {
+        // Storage unavailable or malformed: fall back to all columns.
+    }
+    return null;
+}
 
-    if (filtered.length === 0) {
-        listEl.innerHTML = `
-            <div class="empty-state">
-                <div class="empty-icon">📋</div>
-                <p>${active.size === 0
-                    ? "No stages selected — pick at least one stage above."
-                    : "No applications match the selected stages."}</p>
-            </div>
+function trackerVisibleColumns() {
+    const all = TRACKER_COLUMNS.map(c => c.key);
+    const stored = Array.isArray(state.trackerVisibleColumns)
+        ? state.trackerVisibleColumns.filter(k => all.includes(k))
+        : [];
+    return stored.length ? all.filter(k => stored.includes(k)) : all;
+}
+
+function toggleTrackerColumn(key, checked) {
+    const all = TRACKER_COLUMNS.map(c => c.key);
+    let visible = trackerVisibleColumns();
+    if (checked) {
+        if (!visible.includes(key)) visible.push(key);
+    } else {
+        visible = visible.filter(k => k !== key);
+        if (!visible.length) {
+            showToast("Keep at least one column visible.");
+            renderTrackerList();
+            return;
+        }
+    }
+    state.trackerVisibleColumns = all.filter(k => visible.includes(k));
+    try {
+        localStorage.setItem(TRACKER_COLUMNS_KEY, JSON.stringify(state.trackerVisibleColumns));
+    } catch (e) {
+        // Session-only when storage is unavailable.
+    }
+    persistTrackerUiState();
+    renderTrackerList();
+    fetchTrackerJobs();
+}
+
+function applyTrackerUiState(ui) {
+    // Server profile is the source of truth; localStorage stays the first-paint cache.
+    if (!ui || typeof ui !== "object") return;
+    const all = TRACKER_COLUMNS.map(c => c.key);
+    if (Array.isArray(ui.tracker_columns) && ui.tracker_columns.length) {
+        const columns = all.filter(k => ui.tracker_columns.includes(k));
+        if (columns.length) {
+            state.trackerVisibleColumns = columns;
+            try {
+                localStorage.setItem(TRACKER_COLUMNS_KEY, JSON.stringify(columns));
+            } catch (e) {
+                // Session-only when storage is unavailable.
+            }
+        }
+    }
+    if (Array.isArray(ui.tracker_statuses) && ui.tracker_statuses.length) {
+        state.trackerStatuses = ui.tracker_statuses.map(normalizeTrackerStatus);
+        persistTrackerStatuses();
+    }
+    // One-time upgrade for selections that only ever lived in localStorage.
+    const hasServerColumns = Array.isArray(ui.tracker_columns) && ui.tracker_columns.length > 0;
+    const hasLocalColumns = Array.isArray(state.trackerVisibleColumns) && state.trackerVisibleColumns.length > 0;
+    if (!hasServerColumns && hasLocalColumns) persistTrackerUiState();
+    renderTrackerChips();
+    renderTrackerList();
+}
+
+let _trackerUiPersistTimer = null;
+function persistTrackerUiState() {
+    // Debounced: localStorage already holds the value, this syncs the server profile so the
+    // selection survives a port change, a private window, or another browser.
+    if (_trackerUiPersistTimer) clearTimeout(_trackerUiPersistTimer);
+    _trackerUiPersistTimer = setTimeout(async () => {
+        try {
+            await fetch(`${API_BASE}/api/preferences`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    ui: {
+                        tracker_columns: state.trackerVisibleColumns || [],
+                        tracker_statuses: state.trackerStatuses || [],
+                    },
+                }),
+            });
+        } catch (e) {
+            // Offline: localStorage still carries the selection; the next toggle retries.
+        }
+    }, 700);
+}
+
+let trackerFetchSeq = 0;
+
+function trackerColumnCount(key) {
+    const col = TRACKER_COLUMNS.find(c => c.key === key);
+    if (!col) return 0;
+    if (state.trackerCounts) {
+        return col.statuses.reduce((sum, status) => sum + (state.trackerCounts[status] || 0), 0);
+    }
+    // Counts endpoint unavailable: visible columns can still be counted from the board's own
+    // (fresh, filtered) fetch. Hidden columns are genuinely unknown, so return null rather than
+    // a plausible-looking number from the feed's stale, row-capped snapshot.
+    if (!trackerVisibleColumns().includes(key)) return null;
+    const source = state.trackerJobs || state.jobs || [];
+    return source.filter(job => col.statuses.includes(job.status)).length;
+}
+
+function renderTrackerPills() {
+    const row = document.getElementById("tracker-status-pills");
+    if (!row) return;
+    const visible = trackerVisibleColumns();
+    const pills = TRACKER_COLUMNS.map(col => {
+        const isVisible = visible.includes(col.key);
+        const count = trackerColumnCount(col.key);
+        const unknown = count === null;
+        return `
+            <button type="button" class="tracker-pill ${isVisible ? "is-visible" : "is-hidden"} ${unknown ? "is-unknown" : ""}"
+                data-column="${col.key}" aria-pressed="${isVisible}"
+                onclick="toggleTrackerColumn('${col.key}', ${!isVisible})"
+                title="${unknown ? "Count unavailable — retry the tracker" : `${isVisible ? "Hide" : "Show"} ${col.label} column`}">
+                <span class="tracker-pill-count">${unknown ? "—" : count}</span>
+                <span class="tracker-pill-label">${col.label}</span>
+                ${svgIcon(isVisible ? "eye" : "eye-off", "icon icon-sm")}
+            </button>
         `;
+    }).join("");
+    const warning = state.trackerCountsError
+        ? `<span class="tracker-counts-warning" title="The counts endpoint failed; hidden-column totals are unknown.">
+               ${svgIcon("alert", "icon icon-sm")} Counts unavailable
+           </span>`
+        : "";
+    row.innerHTML = pills + warning;
+}
+
+async function fetchTrackerCounts() {
+    try {
+        const res = await fetch(`${API_BASE}/api/jobs/counts`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        state.trackerCounts = data.counts || {};
+        state.trackerCountsError = false;
+    } catch (e) {
+        console.error("Failed to fetch tracker counts", e);
+        state.trackerCounts = null;
+        state.trackerCountsError = true;
+    }
+    renderTrackerPills();
+}
+
+async function fetchTrackerJobs() {
+    const seq = ++trackerFetchSeq;
+    const all = TRACKER_COLUMNS.map(c => c.key);
+    const visible = trackerVisibleColumns();
+    if (visible.length === all.length && !state.trackerCountsError) {
+        state.trackerJobs = null;
+        renderTrackerList();
         return;
     }
+    const statuses = TRACKER_COLUMNS
+        .filter(c => visible.includes(c.key))
+        .flatMap(c => c.statuses);
+    try {
+        const res = await fetch(`${API_BASE}/api/jobs?statuses=${encodeURIComponent(statuses.join(","))}&limit=5000`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        // A later toggle already issued a newer request; this response is stale.
+        if (seq !== trackerFetchSeq) return;
+        state.trackerJobs = data;
+    } catch (e) {
+        if (seq !== trackerFetchSeq) return;
+        console.error("Failed to fetch tracker jobs", e);
+        // Fall back to the full in-memory list rather than blanking the board.
+        state.trackerJobs = null;
+    }
+    renderTrackerList();
+}
 
-    listEl.innerHTML = filtered.map(job => {
-        const appliedDate = job.applied_at ? formatDate(job.applied_at) : 'N/A';
-        const rejectedDate = job.rejected_at ? formatDate(job.rejected_at) : 'N/A';
-        const jobStatus = normalizeTrackerStatus(job.status);
-        const statusSlug = jobStatus.toLowerCase().replace(/\s+/g, '-');
-        const isShortlisted = jobStatus === "Shortlisted";
-        const isDismissed = jobStatus === "Not Interested";
+function openTrackerCard(event, jobId) {
+    if (Date.now() - (state.trackerDragEndedAt || 0) < 250) return;
+    if (event.target.closest("button, a, summary, input, select, textarea, label")) return;
+    openJobDetailsModal(jobId);
+}
+
+function renderTrackerList() {
+    const board = document.getElementById("tracker-list");
+    if (!board) return;
+
+    const visible = trackerVisibleColumns();
+    renderTrackerPills();
+    const columns = TRACKER_COLUMNS.filter(col => visible.includes(col.key));
+    const source = state.trackerJobs || state.jobs || [];
+
+    const byColumn = {};
+    TRACKER_COLUMNS.forEach(col => { byColumn[col.key] = []; });
+    source.forEach(job => {
+        const col = TRACKER_COLUMNS.find(c => c.statuses.includes(job.status));
+        if (col) byColumn[col.key].push(job);
+    });
+
+    board.innerHTML = columns.map(col => {
+        const rows = byColumn[col.key];
+        const cards = rows.length ? rows.map(job => {
+            const hasScore = job.match_scored === true && job.match_score !== null && job.match_score !== undefined;
+            const score = hasScore ? `${Math.round(job.match_score)}%` : "—";
+            const when = job.applied_at ? formatDate(job.applied_at)
+                : (job.updated_at ? formatDate(job.updated_at) : "");
+            const noJd = job.description_source === "email_snippet";
+            const stale = job.score_input_stale === true;
+            const flags = (noJd || stale) ? `
+                    <div class="tracker-card-flags">
+                        ${noJd ? `<span class="badge warning" title="Tracked from an application email; the stored score is not based on a full job description.">No JD</span>` : ""}
+                        ${stale ? `<span class="badge warning" title="Stored score predates the current JD, resume version, or scoring engine.">Score stale</span>` : ""}
+                    </div>` : "";
+            return `
+                <div class="job-card tracker-card" draggable="true" data-job-id="${job.id}" tabindex="0"
+                     role="button" onclick="openTrackerCard(event, ${job.id})">
+                    <div class="tracker-card-title">${escapeHTML(job.title)}</div>
+                    <div class="tracker-card-company">${escapeHTML(job.company_name || "Direct")}</div>
+                    ${flags}
+                    <div class="tracker-card-foot">
+                        <span>${escapeHTML(when)}</span>
+                        <span class="tracker-card-score">${score}</span>
+                    </div>
+                </div>
+            `;
+        }).join("") : `<div class="tracker-column-empty">No applications</div>`;
 
         return `
-            <div class="job-card ${isShortlisted ? 'shortlisted' : ''} ${isDismissed ? 'not-interested' : ''}" data-job-id="${job.id}" tabindex="0">
-                <div class="job-info-main">
-                    <div class="job-title-row">
-                        <h4>${escapeHTML(job.title)}</h4>
-                        <span class="badge active">${escapeHTML(job.company_name || '')}</span>
-                        ${isShortlisted ? `<span class="badge" style="background:rgba(234,179,8,0.2); color:#facc15; border:1px solid rgba(234,179,8,0.5);">⭐ Shortlisted</span>` : ''}
-                        <span class="status-pill status-${statusSlug}">
-                            ${jobStatus === 'Shortlisted' ? '⭐ Shortlisted' :
-                              jobStatus === 'Applied' ? '🚀 Applied' : 
-                              jobStatus === 'Interview' ? '🎙️ Interview' : 
-                              jobStatus === 'Screening' ? '📋 Screening' : 
-                              jobStatus === 'Offered' ? '🎉 Offered' : 
-                              jobStatus === 'Interview Scheduling' ? '🗓️ Scheduling' :
-                              jobStatus === 'Rejected' ? '📫 Regret' : 
-                              jobStatus === 'Closed' ? '📪 Closed' :
-                              jobStatus === 'Withdrawn' ? '↩️ Withdrawn' :
-                              isDismissed ? '🚫 Dismissed' : '⚪ ' + jobStatus}
-                        </span>
-                    </div>
-                    <div class="job-meta-row">
-                        <span class="job-meta-item">📍 ${escapeHTML(job.location || 'Remote / Various')}</span>
-                        <span class="job-meta-item">📅 Applied: ${appliedDate}</span>
-                        ${jobStatus === 'Applied' && job.submission_confirmed ? `<span class="job-meta-item" style="color:#a6e3a1;">✅ Submission confirmed</span>` : ''}
-                        ${jobStatus === 'Applied' && !job.submission_confirmed ? `<span class="job-meta-item" style="color:#fab387;">🕓 Awaiting submit confirmation</span>` : ''}
-                        ${jobStatus === 'Rejected' ? `<span class="job-meta-item text-danger">🛑 Regret Date: ${rejectedDate}</span>` : ''}
-                    </div>
+            <div class="tracker-column" data-drop-status="${col.key}">
+                <div class="tracker-column-head">
+                    <span>${col.label}</span>
+                    <span class="tracker-column-count">${rows.length}</span>
                 </div>
-                <div class="job-actions-right">
-                    <select class="status-dropdown status-${statusSlug}" onchange="updateJobStatus(${job.id}, this.value, this)">
-                        <option value="Shortlisted" ${isShortlisted ? 'selected' : ''}>⭐ Shortlisted</option>
-                        <option value="To Apply" ${job.status === 'To Apply' ? 'selected' : ''}>⚪ To Apply</option>
-                        <option value="Applied" ${job.status === 'Applied' ? 'selected' : ''}>🚀 Applied</option>
-                        <option value="Screening" ${job.status === 'Screening' ? 'selected' : ''}>📋 Screening</option>
-                        <option value="Interview Scheduling" ${job.status === 'Interview Scheduling' ? 'selected' : ''}>🗓️ Interview Scheduling</option>
-                        <option value="Interview" ${job.status === 'Interview' ? 'selected' : ''}>🎙️ Interview</option>
-                        <option value="Offered" ${job.status === 'Offered' ? 'selected' : ''}>🎉 Offered</option>
-                        <option value="Rejected" ${job.status === 'Rejected' ? 'selected' : ''}>📫 Rejected</option>
-                        <option value="Closed" ${job.status === 'Closed' ? 'selected' : ''}>📪 Closed</option>
-                        <option value="Withdrawn" ${job.status === 'Withdrawn' ? 'selected' : ''}>↩️ Withdrawn</option>
-                        <option value="Not Interested" ${isDismissed ? 'selected' : ''}>🚫 Dismissed</option>
-                    </select>
-                    ${isDismissed ? `
-                        <button class="btn btn-outline btn-sm" onclick="restoreJob(${job.id}, event)" title="Restore position back to active opportunities">
-                            ↺ Un-Dismiss
-                        </button>
-                    ` : `
-                        <button class="btn btn-primary btn-sm" onclick="launchApply(${job.id})">
-                            🚀 Apply ↗
-                        </button>
-                    `}
-                    <button class="btn btn-outline btn-sm" onclick="openJobDetailsModal(${job.id})">
-                        View Dossier
-                    </button>
-                </div>
+                <div class="tracker-column-body">${cards}</div>
             </div>
         `;
     }).join("");
+}
+
+function refreshTrackerIfVisible() {
+    const section = document.getElementById("tracker-section");
+    if (!section || section.classList.contains("hidden")) return;
+    fetchTrackerCounts().then(fetchTrackerJobs);
 }
 
 async function toggleShortlistJob(jobId, e) {
@@ -2494,6 +2706,7 @@ async function toggleShortlistJob(jobId, e) {
         job.status = newStatus;
         showToast(newStatus === "Shortlisted" ? "⭐ Saved to Shortlist!" : "Removed from Shortlist");
         applyJobFilters();
+        refreshTrackerIfVisible();
     } catch (err) {
         showToast("⚠️ Could not update shortlist: " + err.message);
     }
@@ -2514,10 +2727,7 @@ async function dismissJob(jobId, e) {
         job.status = "Not Interested";
         showToast(`🚫 Dismissed '${job.title}' (hidden from active feed)`);
         applyJobFilters();
-        const trackerSection = document.getElementById("tracker-section");
-        if (trackerSection && !trackerSection.classList.contains("hidden")) {
-            renderTrackerList();
-        }
+        refreshTrackerIfVisible();
         await fetchDismissedPatterns();
     } catch (err) {
         showToast("⚠️ Could not dismiss position: " + err.message);
@@ -2539,10 +2749,7 @@ async function restoreJob(jobId, e) {
         job.status = "To Apply";
         showToast(`↺ Restored '${job.title}' to active feed`);
         applyJobFilters();
-        const trackerSection = document.getElementById("tracker-section");
-        if (trackerSection && !trackerSection.classList.contains("hidden")) {
-            renderTrackerList();
-        }
+        refreshTrackerIfVisible();
     } catch (err) {
         showToast("⚠️ Could not restore position: " + err.message);
     }
@@ -4167,15 +4374,13 @@ async function updateJobStatus(jobId, newStatus, selectEl) {
         }
         // Re-renders the feed AND refreshes the feed/tracker facet counts from state.jobs.
         applyJobFilters();
-        const trackerSection = document.getElementById("tracker-section");
-        if (trackerSection && !trackerSection.classList.contains("hidden")) {
-            renderTrackerList();
-        }
+        refreshTrackerIfVisible();
         showToast(`Status updated to '${newStatus}'`);
     } catch (e) {
         console.error("Failed to update job status", e);
-        // Never leave the dropdown showing a stage that was not persisted.
+        // Never leave a control showing a stage that was not persisted.
         if (selectEl && previousStatus) selectEl.value = previousStatus;
+        refreshTrackerIfVisible();
         showToast(`⚠️ Could not update stage: ${e.message}`);
     }
 }

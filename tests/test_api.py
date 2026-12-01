@@ -284,6 +284,15 @@ def test_job_crud_and_status_tracking():
     in_progress = client.get("/api/jobs?in_progress_only=true").json()
     assert len(in_progress) == 1
 
+    # 5b. Multi-status filter (tracker column visibility)
+    multi = client.get("/api/jobs?statuses=Applied,Screening").json()
+    assert [j["id"] for j in multi] == [job_id]
+    assert client.get("/api/jobs?statuses=Offered,Rejected").json() == []
+
+    counts = client.get("/api/jobs/counts").json()
+    assert counts["counts"].get("Applied") == 1
+    assert counts["total"] >= 1
+
     # 6. Move status to 'Not Interested'
     dismiss_res = client.patch(
         f"/api/jobs/{job_id}/status", json={"status": "Not Interested"}

@@ -1792,6 +1792,7 @@ def delete_company(company_id: int, db: Session = Depends(get_db)):
 @app.get("/api/jobs", response_model=List[JobOut])
 def list_jobs(
     status_filter: Optional[str] = Query(None, alias="status"),
+    statuses: Optional[str] = Query(None, description="Comma-separated status list; takes precedence over status"),
     in_progress_only: bool = Query(False),
     company_id: Optional[int] = None,
     min_score: Optional[float] = None,
@@ -1805,7 +1806,7 @@ def list_jobs(
     db: Session = Depends(get_db),
 ):
     """
-    Lists tracked jobs with optional filters for status, in-progress state, company, score, title, location, work mode,
+    Lists tracked jobs with optional filters for status (single or comma-separated list), in-progress state, company, score, title, location, work mode,
     source type (LinkedIn / Direct / Email), a specific sync batch, or "new from sync" review items.
 
     Bounded by ``limit``: the ORDER BY is on the indexed ``created_at`` now, but an unbounded
@@ -1813,7 +1814,10 @@ def list_jobs(
     """
     query = db.query(Job)
 
-    if in_progress_only:
+    wanted_statuses = [s.strip() for s in (statuses or "").split(",") if s.strip()]
+    if wanted_statuses:
+        query = query.filter(Job.status.in_(wanted_statuses))
+    elif in_progress_only:
         query = query.filter(
             Job.status.in_(
                 [
@@ -1889,6 +1893,192 @@ def list_jobs(
         j_out.company_name = j.company.name if j.company else None
         results.append(_apply_score_provenance(j_out, j, prov_ctx))
     return results
+
+
+@app.get("/api/jobs/counts")
+def count_jobs_by_status(db: Session = Depends(get_db)):
+    """Counts per status for the tracker summary.
+
+    Deliberately unfiltered: the tracker needs every stage's total even when only a subset of
+    columns is fetched. One GROUP BY keeps it cheap next to the filtered row query.
+    """
+    from sqlalchemy import func
+
+    rows = db.query(Job.status, func.count(Job.id)).group_by(Job.status).all()
+    counts = {(status or "To Apply"): count for status, count in rows}
+    return {"counts": counts, "total": sum(counts.values())}
+
+
+def _merge_job_from_portal(
+    job: Job,
+    *,
+    url: str = "",
+    requisition_id: str = "",
+    location: str = "",
+    description: str = "",
+) -> List[str]:
+    """Fill a tracked row from the live posting without overwriting better portal data."""
+    updated: List[str] = []
+    url = (url or "").strip()
+    requisition_id = (requisition_id or "").strip()
+    location = (location or "").strip()
+    description = (description or "").strip()
+
+    if url and not (job.url or "").strip():
+        job.url = url
+        updated.append("url")
+    if requisition_id and not (job.requisition_id or "").strip():
+        job.requisition_id = requisition_id
+        job.requisition_source = "generic"
+        updated.append("requisition_id")
+    if location and (
+        not (job.location or "").strip() or job.location == "Remote / Various"
+    ):
+        job.location = location
+        updated.append("location")
+    if looks_like_real_jd(description):
+        if job.description_source != "portal" or len(description) > len(job.description or ""):
+            job.description = description
+            updated.append("description")
+        job.description_source = "portal"
+    elif not job.description_source:
+        job.description_source = (
+            "email_snippet" if job.source == "Gmail Application" else "unknown"
+        )
+        updated.append("description_source")
+    return updated
+
+
+def _resolve_job_row(
+    db: Session,
+    *,
+    title: str,
+    company: str = "",
+    url: str = "",
+    requisition_id: str = "",
+    location: str = "",
+    description: str = "",
+    create: bool = False,
+):
+    """Find the tracked row for a live posting, strongest key first.
+
+    Returns ``(job, created, matched_by)``. ``create=False`` never mints a row for a posting the
+    operator has not acted on yet.
+    """
+    title = (title or "").strip()[:255]
+    company = (company or "").strip()
+    url = (url or "").strip()
+    requisition_id = (requisition_id or "").strip()
+
+    if not title:
+        return None, False, "no_title"
+
+    if url:
+        job = db.query(Job).filter(Job.url == url).first()
+        if job:
+            return job, False, "url"
+
+    comp = None
+    if company:
+        comp = db.query(Company).filter(Company.name.ilike(company)).first()
+        if comp is None:
+            candidates = db.query(Company).filter(Company.name.ilike(f"%{company}%")).all()
+            matched = [c for c in candidates if _company_names_match(c.name, company)]
+            if len(matched) == 1:
+                comp = matched[0]
+
+    if requisition_id:
+        query = db.query(Job).filter(Job.requisition_id == requisition_id)
+        if comp is not None:
+            query = query.filter(Job.company_id == comp.id)
+        by_req = [j for j in query.all() if j.status != "Not Interested"]
+        if len(by_req) == 1:
+            return by_req[0], False, "requisition"
+        if len(by_req) > 1:
+            return None, False, "ambiguous_requisition"
+
+    if comp is not None:
+        wanted = _title_tokens(title)
+        if wanted:
+            siblings = (
+                db.query(Job)
+                .filter(Job.company_id == comp.id, Job.status != "Not Interested")
+                .all()
+            )
+            exact = [j for j in siblings if _title_tokens(j.title) == wanted]
+            if exact:
+                exact.sort(key=lambda j: (0 if _is_live_application(j) else 1, -j.id))
+                return exact[0], False, "title"
+
+    if not create:
+        return None, False, "none"
+
+    if not company or _company_looks_like_a_sentence(company):
+        return None, False, "no_company"
+    resolved = resolve_company_name(company, known_company_names(db)) or company
+    comp, _company_created = find_or_create_company(db, resolved)
+    if comp is None:
+        return None, False, "blocked_company"
+
+    job = Job(
+        company_id=comp.id,
+        title=title,
+        description=description or "",
+        url=url or None,
+        location=location or "Remote / Various",
+        source="Browser Extension",
+        source_type="Direct",
+        status="To Apply",
+        requisition_id=requisition_id or None,
+        requisition_source="generic" if requisition_id else None,
+        description_source="portal" if looks_like_real_jd(description) else "unknown",
+        match_score=0,
+        match_scored=False,
+    )
+    db.add(job)
+    db.flush()
+    return job, True, "created"
+
+
+@app.post("/api/jobs/resolve", response_model=JobResolveResponse)
+def resolve_job_from_portal(
+    payload: JobResolveRequest, db: Session = Depends(get_db)
+):
+    """Link a live posting (browser extension) to its tracked job row.
+
+    Matching order: URL, employer requisition id, then company + normalized title. With
+    ``create=True`` an unmatched posting becomes a new row; analysis only links, never creates.
+    """
+    job, created, matched_by = _resolve_job_row(
+        db,
+        title=payload.title,
+        company=payload.company or "",
+        url=payload.url or "",
+        requisition_id=payload.requisition_id or "",
+        location=payload.location or "",
+        description=payload.description or "",
+        create=payload.create,
+    )
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No tracked job matched this posting.",
+        )
+    updated = _merge_job_from_portal(
+        job,
+        url=payload.url or "",
+        requisition_id=payload.requisition_id or "",
+        location=payload.location or "",
+        description=payload.description or "",
+    )
+    db.commit()
+    db.refresh(job)
+    return JobResolveResponse(
+        job_id=job.id,
+        created=created,
+        matched_by=matched_by,
+        updated_fields=updated,
+    )
 
 
 # -------------------------------------------------------------
