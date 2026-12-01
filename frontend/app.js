@@ -62,8 +62,53 @@ let state = {
     targetCountry: localStorage.getItem("job_agent_target_country") || "India",
     targetWorkMode: localStorage.getItem("job_agent_target_workmode") || "all",
     userTimezone: localStorage.getItem("job_agent_timezone") || (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"),
-    criteriaFilterActive: localStorage.getItem("job_agent_criteria_filter_active") !== "false"
+    criteriaFilterActive: localStorage.getItem("job_agent_criteria_filter_active") !== "false",
+    trackerDraggingId: null,
+    trackerDragEndedAt: 0,
+    trackerVisibleColumns: loadTrackerColumns(),
+    trackerJobs: null,
+    trackerCounts: null,
+    trackerCountsError: false
 };
+
+// Inline-SVG icon markup. The sprite lives in index.html so glyphs never depend on device emoji fonts.
+function svgIcon(name, cls = "icon") {
+    return `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+}
+
+function toggleFeedFilters() {
+    const panel = document.getElementById("feed-filter-panel");
+    const btn = document.getElementById("btn-feed-filters");
+    if (!panel) return;
+    const open = panel.classList.toggle("hidden") === false;
+    if (btn) btn.setAttribute("aria-expanded", String(open));
+}
+
+function switchResumeTab(name) {
+    const target = name === "memory" ? "memory" : "resume";
+    document.querySelectorAll("#resume-section [data-resume-tab]").forEach(btn => {
+        btn.classList.toggle("active", btn.getAttribute("data-resume-tab") === target);
+    });
+    const resumePanel = document.getElementById("resume-tab-resume");
+    const memoryPanel = document.getElementById("resume-tab-memory");
+    if (resumePanel) resumePanel.classList.toggle("hidden", target !== "resume");
+    if (memoryPanel) memoryPanel.classList.toggle("hidden", target !== "memory");
+    try {
+        localStorage.setItem("job_agent_resume_tab", target);
+    } catch (e) {
+        // Session-only when storage is unavailable.
+    }
+}
+
+function markSettingsDirty() {
+    const hint = document.getElementById("settings-dirty-hint");
+    if (hint) hint.classList.remove("hidden");
+}
+
+function clearSettingsDirty() {
+    const hint = document.getElementById("settings-dirty-hint");
+    if (hint) hint.classList.add("hidden");
+}
 
 let configuredGoogleQueries = [];
 
@@ -86,8 +131,8 @@ document.addEventListener("DOMContentLoaded", () => {
 // Navigation & Section Toggling
 // -------------------------------------------------------------
 const NAV_TITLES = {
-    dashboard: { title: "Job Feed & Discovery", sub: "Real-time alerts, ATS match scores, due diligence checks, and assisted applications." },
-    tracker: { title: "Application Lifecycle Tracker", sub: "Track application statuses, interview schedules, and regret responses." },
+    dashboard: { title: "Job Feed", sub: "Discovery and triage — save, dismiss, or apply. Stages are managed in the Tracker." },
+    tracker: { title: "Application Tracker", sub: "The single source of truth for every application stage." },
     companies: { title: "Target Companies & Portals", sub: "Configure and manage organizations monitored for opportunities." },
     resume: { title: "Applicant Resume & Profile", sub: "Encrypted profile storage and AI ATS extraction breakdown." },
     tasks: { title: "Background Tasks, Queue & Scheduled Automations", sub: "Track asynchronous discovery scans, LLM queue depth, and hands-free cron schedules." },
@@ -124,10 +169,12 @@ function activateSection(name, { updateHash = true } = {}) {
     updateDockMode();
 
     if (target === "tracker") {
-        renderTrackerList();
+        refreshTrackerIfVisible();
     } else if (target === "companies") {
         fetchCompanyCatalog();
         fetchCompanies();
+    } else if (target === "resume") {
+        switchResumeTab(localStorage.getItem("job_agent_resume_tab") || "resume");
     } else if (target === "tasks") {
         fetchTasksStatus(true);
     } else if (target === "settings") {
@@ -228,7 +275,6 @@ function initEventListeners() {
 
     // 4. Search, Preference and Filter Controls
     const searchInput = document.getElementById("job-search-input");
-    const statusFilter = document.getElementById("status-filter");
     const scoreFilter = document.getElementById("score-filter");
 
     const savedTitles = localStorage.getItem("job_target_titles");
@@ -338,6 +384,20 @@ function initEventListeners() {
             }
         });
     }
+
+    // Close any open disclosure menu when clicking elsewhere on the page.
+    document.addEventListener("click", (event) => {
+        document.querySelectorAll("details.header-menu[open], details.card-menu[open]").forEach(menu => {
+            if (!menu.contains(event.target)) menu.open = false;
+        });
+    });
+
+    // Settings: surface unsaved edits until the next successful save.
+    const settingsSection = document.getElementById("settings-section");
+    if (settingsSection) {
+        settingsSection.addEventListener("input", markSettingsDirty);
+        settingsSection.addEventListener("change", markSettingsDirty);
+    }
 }
 
 // -------------------------------------------------------------
@@ -401,10 +461,10 @@ function markActiveCard(jobId) {
 // A row is the thing you select, not its "Intel & Prep" button: clicking anywhere on a card
 // (outside its own controls) opens the dossier. Enter does the same for keyboard users.
 function initCardActivation() {
-    ["job-feed", "tracker-list"].forEach(containerId => {
+    ["job-feed"].forEach(containerId => {
         const container = document.getElementById(containerId);
         if (!container) return;
-        const interactive = (target) => target.closest("button, a, select, input, textarea, label");
+        const interactive = (target) => target.closest("button, a, select, input, textarea, label, summary, details");
         container.addEventListener("click", (event) => {
             if (interactive(event.target)) return;
             const card = event.target.closest(".job-card[data-job-id]");
@@ -676,9 +736,9 @@ function updateCriteriaSummaryBar() {
         : (state.targetWorkMode.charAt(0).toUpperCase() + state.targetWorkMode.slice(1));
 
     summaryContainer.innerHTML = `
-        <span class="criteria-tag">🎯 <strong>Roles:</strong> ${escapeHTML(rolesStr)}</span>
-        <span class="criteria-tag">🏙️ <strong>Location:</strong> ${escapeHTML(citiesStr)}</span>
-        <span class="criteria-tag">💼 <strong>Mode:</strong> ${escapeHTML(modeStr)}</span>
+        <span class="criteria-tag"><strong>Roles:</strong> ${escapeHTML(rolesStr)}</span>
+        <span class="criteria-tag"><strong>Location:</strong> ${escapeHTML(citiesStr)}</span>
+        <span class="criteria-tag"><strong>Mode:</strong> ${escapeHTML(modeStr)}</span>
     `;
 }
 
@@ -737,7 +797,7 @@ function renderTargetCitiesChips() {
             const countryTitle = info ? ` title="${escapeHTML(info.name)}"` : "";
             return `
             <span class="city-chip"${countryTitle}>
-                <span>📍 ${flag}${escapeHTML(city)}</span>
+                <span>${flag}${escapeHTML(city)}</span>
                 <span class="city-chip-remove" onclick="removeCityKeyword(${idx})" title="Remove city">✕</span>
             </span>
         `;
@@ -1228,8 +1288,8 @@ async function completeOnboardingAndLaunch() {
     document.getElementById("onboarding-section")?.classList.add("hidden");
     document.getElementById("dashboard-section")?.classList.remove("hidden");
     document.querySelector(".nav-item[data-section='dashboard']")?.classList.add("active");
-    document.getElementById("page-title").innerText = "Job Feed & Discovery";
-    document.getElementById("page-subtitle").innerText = "Real-time alerts, ATS match scores, due diligence checks, and assisted applications.";
+    document.getElementById("page-title").innerText = "Job Feed";
+    document.getElementById("page-subtitle").innerText = "Discovery and triage — save, dismiss, or apply. Stages are managed in the Tracker.";
 
     // 4. Launch targeted discovery
     await triggerScrape();
@@ -1638,20 +1698,12 @@ function updateKPIStats(filteredJobs) {
     const ghost = list.filter(j => j.is_ghost_job).length;
     const genuine = list.filter(j => !j.is_ghost_job).length;
 
-    const elActive = document.getElementById("stat-active") || document.getElementById("stat-applied");
-    const elActiveDesc = elActive?.parentElement?.querySelector(".stat-desc");
-    const elHigh = document.getElementById("stat-high-match") || document.getElementById("stat-matches");
-    const elGhost = document.getElementById("stat-ghost") || document.getElementById("stat-total");
+    const elActive = document.getElementById("stat-active");
+    const elHigh = document.getElementById("stat-high-match");
+    const elGhost = document.getElementById("stat-ghost");
     const elGen = document.getElementById("stat-genuine");
 
     if (elActive) elActive.innerText = active;
-    if (elActiveDesc) {
-        if (state.jobs.length > active) {
-            elActiveDesc.innerText = `Showing ${active} of ${state.jobs.length} total in DB`;
-        } else {
-            elActiveDesc.innerText = `Applications in progress`;
-        }
-    }
     if (elHigh) elHigh.innerText = highMatches;
     if (elGhost) elGhost.innerText = ghost;
     if (elGen) elGen.innerText = genuine;
@@ -1771,13 +1823,12 @@ function matchesTargetRole(jobTitle, jobDescription, targetRoles) {
 // Job Feed & Filter Rendering
 // -------------------------------------------------------------
 function updateFeedTabCounts() {
-    const allCountEl = document.getElementById("feed-count-all");
-    const shortlistedCountEl = document.getElementById("feed-count-shortlisted");
-    const toApplyCountEl = document.getElementById("feed-count-to-apply");
+    const newCountEl = document.getElementById("feed-count-new");
+    const savedCountEl = document.getElementById("feed-count-shortlisted");
     const appliedCountEl = document.getElementById("feed-count-applied");
     const dismissedCountEl = document.getElementById("feed-count-dismissed");
 
-    let cAll = 0, cShortlisted = 0, cToApply = 0, cApplied = 0, cDismissed = 0;
+    let cNew = 0, cSaved = 0, cApplied = 0, cDismissed = 0;
 
     const query = (document.getElementById("job-search-input")?.value || "").toLowerCase();
     const minScore = parseFloat(document.getElementById("score-filter")?.value || "0");
@@ -1788,7 +1839,6 @@ function updateFeedTabCounts() {
     state.jobs.forEach(j => {
         const s = j.status || "To Apply";
 
-        // Feed tab count calculation synchronized with active search & criteria filters
         const matchesQuery = !query || 
             j.title.toLowerCase().includes(query) || 
             (j.company_name && j.company_name.toLowerCase().includes(query)) ||
@@ -1815,26 +1865,19 @@ function updateFeedTabCounts() {
             if (s === "Not Interested" || s === "Ignored") {
                 cDismissed++;
             } else if (s === "Shortlisted" || s === "Saved") {
-                cShortlisted++;
-                cAll++;
+                cSaved++;
             } else if (s === "To Apply") {
-                cToApply++;
-                cAll++;
-            } else if (s === "Applied" || ["Screening", "Interview Scheduling", "Interview", "Offered"].includes(s)) {
+                cNew++;
+            } else if (["Applied", "Screening", "Interview Scheduling", "Interview", "Offered"].includes(s)) {
                 cApplied++;
-                cAll++;
             }
         }
     });
 
-    if (allCountEl) allCountEl.innerText = cAll;
-    if (shortlistedCountEl) shortlistedCountEl.innerText = cShortlisted;
-    if (toApplyCountEl) toApplyCountEl.innerText = cToApply;
+    if (newCountEl) newCountEl.innerText = cNew;
+    if (savedCountEl) savedCountEl.innerText = cSaved;
     if (appliedCountEl) appliedCountEl.innerText = cApplied;
     if (dismissedCountEl) dismissedCountEl.innerText = cDismissed;
-
-    // Tracker stage chips carry their own counts, derived from the same job list.
-    renderTrackerChipCounts();
 }
 
 function setFeedTab(tabName) {
@@ -1948,7 +1991,6 @@ function applyJobFilters() {
     renderReviewBatchChip();
 
     const query = (document.getElementById("job-search-input")?.value || "").toLowerCase();
-    const statusVal = document.getElementById("status-filter")?.value || "all";
     const minScore = parseFloat(document.getElementById("score-filter")?.value || "0");
     const sourceVal = (state.sourceFilter || "all").toLowerCase();
 
@@ -1974,23 +2016,16 @@ function applyJobFilters() {
         }
         if (!matchesSource) return false;
 
-        // Tab & Status condition
+        // Tab buckets: New = unactioned, Saved = shortlist, Applied = live pipeline, Dismissed.
         let matchesTab = true;
         if (state.feedTab === "all") {
-            if (statusVal === "all") {
-                // In Active Feed, show unapplied actionable opportunities (To Apply & Shortlisted)
-                matchesTab = jStatus === "To Apply" || jStatus === "Shortlisted" || jStatus === "Saved";
-            } else {
-                matchesTab = jStatus === statusVal;
-            }
+            matchesTab = jStatus === "To Apply";
         } else if (state.feedTab === "Shortlisted") {
-            matchesTab = (jStatus === "Shortlisted" || jStatus === "Saved") && (statusVal === "all" || jStatus === statusVal);
-        } else if (state.feedTab === "To Apply") {
-            matchesTab = jStatus === "To Apply" && (statusVal === "all" || jStatus === statusVal);
+            matchesTab = jStatus === "Shortlisted" || jStatus === "Saved";
         } else if (state.feedTab === "Applied") {
-            matchesTab = ["Applied", "Screening", "Interview Scheduling", "Interview", "Offered"].includes(jStatus) && (statusVal === "all" || jStatus === statusVal);
+            matchesTab = ["Applied", "Screening", "Interview Scheduling", "Interview", "Offered"].includes(jStatus);
         } else if (state.feedTab === "Not Interested") {
-            matchesTab = (jStatus === "Not Interested" || jStatus === "Ignored") && (statusVal === "all" || jStatus === statusVal);
+            matchesTab = jStatus === "Not Interested" || jStatus === "Ignored";
         }
 
         const matchesQuery = !query || 
@@ -2020,7 +2055,7 @@ function applyJobFilters() {
         return matchesTab && matchesQuery && matchesScore && matchesTitles && matchesLocation && matchesWorkMode;
     });
 
-    updateKPIStats(filtered);
+    updateKPIStats(state.jobs);
     renderJobFeed(filtered);
 }
 
@@ -2050,9 +2085,9 @@ function renderJobFeed(jobs) {
             : "AI match score";
 
         const recMap = {
-            apply: { label: "✅ Apply", cls: "rec-apply" },
-            apply_with_caution: { label: "⚠️ Caution", cls: "rec-caution" },
-            skip: { label: "⛔ Skip", cls: "rec-skip" },
+            apply: { label: "Apply", cls: "rec-apply" },
+            apply_with_caution: { label: "Caution", cls: "rec-caution" },
+            skip: { label: "Skip", cls: "rec-skip" },
         };
         const rec = recMap[job.apply_recommendation];
         const recBadge = rec
@@ -2063,15 +2098,15 @@ function renderJobFeed(jobs) {
         const initial = compName.trim().charAt(0).toUpperCase();
 
         const ghostBadge = job.is_ghost_job 
-            ? `<span class="badge ghost" title="Flagged as potential ghost listing">⚠️ Ghost Alert</span>`
-            : `<span class="badge verified" title="Verified active direct posting">🛡️ Genuine</span>`;
+            ? `<span class="badge ghost" title="Flagged as potential ghost listing">${svgIcon("alert", "icon icon-sm")} Ghost risk</span>`
+            : `<span class="badge verified" title="Verified active direct posting">${svgIcon("shield", "icon icon-sm")} Genuine</span>`;
 
         const tailoredBadge = (job.cover_letter_draft && job.cover_letter_draft.length > 20)
-            ? `<span class="tailored-badge" title="AI Tailored cover letter and resume points ready">⚡ Tailored</span>`
+            ? `<span class="tailored-badge" title="AI tailored cover letter and resume points ready">${svgIcon("spark", "icon icon-sm")} Tailored</span>`
             : '';
 
         const syncBadge = job.sync_batch_id
-            ? `<span class="sync-new-badge" title="New from your last LinkedIn sync — not yet reviewed">📥 New from sync</span>`
+            ? `<span class="sync-new-badge" title="New from your last LinkedIn sync — not yet reviewed">${svgIcon("download", "icon icon-sm")} New from sync</span>`
             : '';
 
         const isChecked = state.selectedJobIds.has(job.id);
@@ -2080,6 +2115,24 @@ function renderJobFeed(jobs) {
         const isShortlisted = job.status === "Shortlisted" || job.status === "Saved";
         const isDismissed = job.status === "Not Interested" || job.status === "Ignored";
         const isApplied = ["Applied", "Screening", "Interview Scheduling", "Interview", "Offered", "Rejected", "Closed", "Withdrawn"].includes(job.status);
+
+        const statusLabels = {
+            Shortlisted: "Shortlisted", Saved: "Shortlisted", Applied: "Applied",
+            Screening: "Screening", "Interview Scheduling": "Scheduling", Interview: "Interview",
+            Offered: "Offer", Rejected: "Rejected", Closed: "Closed", Withdrawn: "Withdrawn",
+            "Not Interested": "Dismissed", Ignored: "Dismissed"
+        };
+        const statusPill = statusLabels[job.status]
+            ? `<span class="status-pill status-${statusSlug}">${statusLabels[job.status]}</span>`
+            : '';
+        const provenanceBadge = job.description_source === "email_snippet"
+            ? `<span class="badge warning" title="Tracked from an application email; the stored score is not based on a full job description.">No JD</span>`
+            : (job.score_input_stale
+                ? `<span class="badge warning" title="Stored score predates the current JD, resume version, or scoring engine.">Score stale</span>`
+                : '');
+        // One secondary badge only: provenance first, then sync, recommendation, tailoring.
+        const extraBadge = provenanceBadge
+            || (job.sync_batch_id ? syncBadge : (recBadge || tailoredBadge));
 
         return `
             <div class="job-card ${isChecked ? 'selected' : ''} ${isShortlisted ? 'shortlisted' : ''} ${isDismissed ? 'not-interested' : ''}" data-job-id="${job.id}" tabindex="0">
@@ -2091,64 +2144,44 @@ function renderJobFeed(jobs) {
                     <div class="job-title-row">
                         <h4>${escapeHTML(job.title)}</h4>
                         <span class="company-name-pill">${escapeHTML(compName)}</span>
-                        ${isShortlisted ? `<span class="badge" style="background:rgba(234,179,8,0.2); color:#facc15; border:1px solid rgba(234,179,8,0.5);">⭐ Shortlisted</span>` : ''}
-                        ${job.status === 'Applied' ? (job.submission_confirmed ? `<span class="badge" style="background:rgba(166,227,161,0.2); color:#a6e3a1; border:1px solid rgba(166,227,161,0.5);">✅ Submitted</span>` : `<span class="badge" style="background:rgba(250,179,135,0.15); color:#fab387; border:1px solid rgba(250,179,135,0.4);">🕓 Awaiting submit</span>`) : ''}
+                        ${statusPill}
                         ${ghostBadge}
-                        ${tailoredBadge}
-                        ${syncBadge}
-                        ${recBadge}
+                        ${extraBadge}
                     </div>
                     <div class="job-meta-row">
-                        <span class="job-meta-item">📍 ${escapeHTML(job.location || 'Remote / Various')}</span>
-                        <span class="job-meta-item">💰 ${escapeHTML(job.salary_range || 'Competitive')}</span>
-                        <span class="job-meta-item">📅 ${postedDate}</span>
-                        <span class="job-meta-item">🔗 ${escapeHTML(job.source || 'Direct Portal')}</span>
+                        <span class="job-meta-item">${svgIcon("pin")} ${escapeHTML(job.location || 'Remote / Various')}</span>
+                        <span class="job-meta-item">${svgIcon("cash")} ${escapeHTML(job.salary_range || 'Competitive')}</span>
+                        <span class="job-meta-item">${svgIcon("calendar")} ${postedDate}</span>
+                        <span class="job-meta-item">${svgIcon("link")} ${escapeHTML(job.source || 'Direct Portal')}</span>
                     </div>
                 </div>
 
                 <div class="job-actions-right">
                     <div class="match-pill ${scoreClass}" title="${scoreTitle}">
-                        ${hasScore ? `🎯 ${score}% Match` : '🎯 —'}
+                        ${hasScore ? `${score}%` : '—'}
                     </div>
-                    <select class="status-dropdown status-${statusSlug}" onchange="updateJobStatus(${job.id}, this.value, this)">
-                        <option value="Shortlisted" ${isShortlisted ? 'selected' : ''}>⭐ Shortlisted</option>
-                        <option value="To Apply" ${job.status === 'To Apply' ? 'selected' : ''}>⚪ To Apply</option>
-                        <option value="Applied" ${job.status === 'Applied' ? 'selected' : ''}>🚀 Applied</option>
-                        <option value="Screening" ${job.status === 'Screening' ? 'selected' : ''}>📋 Screening</option>
-                        <option value="Interview Scheduling" ${job.status === 'Interview Scheduling' ? 'selected' : ''}>🗓️ Interview Scheduling</option>
-                        <option value="Interview" ${job.status === 'Interview' ? 'selected' : ''}>🎙️ Interview</option>
-                        <option value="Offered" ${job.status === 'Offered' ? 'selected' : ''}>🎉 Offered</option>
-                        <option value="Rejected" ${job.status === 'Rejected' ? 'selected' : ''}>📫 Rejected</option>
-                        <option value="Closed" ${job.status === 'Closed' ? 'selected' : ''}>📪 Closed</option>
-                        <option value="Withdrawn" ${job.status === 'Withdrawn' ? 'selected' : ''}>↩️ Withdrawn</option>
-                        <option value="Not Interested" ${isDismissed ? 'selected' : ''}>🚫 Dismissed</option>
-                    </select>
-
-                    ${!isApplied ? `
-                        <button class="btn-shortlist-action ${isShortlisted ? 'is-saved' : ''}" onclick="toggleShortlistJob(${job.id}, event)" title="${isShortlisted ? 'Saved in Shortlist (Click to remove)' : 'Save to Shortlist'}">
-                            ${isShortlisted ? '⭐ Shortlisted' : '☆ Save'}
+                    ${isDismissed ? `
+                        <button class="btn btn-outline btn-sm" onclick="restoreJob(${job.id}, event)" title="Restore to the New bucket">
+                            ${svgIcon("sync")} Restore
                         </button>
-
-                        ${isDismissed ? `
-                            <button class="btn btn-outline btn-sm" onclick="restoreJob(${job.id}, event)" title="Restore / un-dismiss position back to active feed">
-                                ↺ Un-Dismiss
-                            </button>
-                        ` : `
-                            <button class="btn-dismiss-action" onclick="dismissJob(${job.id}, event)" title="Dismiss and hide from active feed">
-                                🚫 Dismiss
-                            </button>
-                        `}
-                    ` : ''}
-
-                    <button class="btn btn-outline btn-sm" onclick="tailorJobDirect(${job.id})" title="Generate tailored cover letter and resume points with AI">
-                        ⚡ Tailor AI
-                    </button>
-                    <button class="btn btn-outline btn-sm" onclick="openJobDetailsModal(${job.id})">
-                        📋 Intel & Prep
-                    </button>
-                    <button class="btn ${isApplied ? 'btn-outline' : 'btn-primary'} btn-sm" onclick="launchApply(${job.id})" title="${isApplied ? 'Re-open application portal' : 'Apply in your browser'}">
-                        ${isApplied ? '🚀 Reopen ↗' : '🚀 Apply ↗'}
-                    </button>
+                    ` : `
+                        <button class="btn btn-outline btn-sm" onclick="toggleShortlistJob(${job.id}, event)" title="${isShortlisted ? 'Remove from Saved' : 'Save to Shortlist'}">
+                            ${svgIcon("star")} ${isShortlisted ? 'Saved' : 'Save'}
+                        </button>
+                        <button class="btn ${isApplied ? 'btn-outline' : 'btn-primary'} btn-sm" onclick="launchApply(${job.id})" title="${isApplied ? 'Re-open application portal' : 'Apply in your browser'}">
+                            ${isApplied ? 'Reopen' : 'Apply'} ${svgIcon("external")}
+                        </button>
+                    `}
+                    <details class="card-menu">
+                        <summary class="icon-btn" title="More actions" aria-label="More actions">${svgIcon("more")}</summary>
+                        <div class="menu-pop">
+                            <button type="button" onclick="tailorJobDirect(${job.id})">${svgIcon("spark")} Tailor with AI</button>
+                            <button type="button" onclick="openJobDetailsModal(${job.id})">${svgIcon("doc")} Intel &amp; prep</button>
+                            ${isDismissed
+                                ? `<button type="button" onclick="restoreJob(${job.id}, event)">${svgIcon("sync")} Restore</button>`
+                                : `<button type="button" onclick="dismissJob(${job.id}, event)">${svgIcon("ban")} Dismiss</button>`}
+                        </div>
+                    </details>
                 </div>
             </div>
         `;
@@ -5149,6 +5182,7 @@ async function saveSettingsModal() {
     }
 
     initTargetPreferences();
+    clearSettingsDirty();
     showToast("⚙️ Settings saved.");
 }
 
@@ -5234,7 +5268,7 @@ async function triggerScrape() {
         scrapeAbortController = null;
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<span class="btn-icon">⚡</span> Scan & Analyze Jobs`;
+            btn.innerHTML = `${svgIcon("bolt")} Scan portals`;
         }
         if (stopBtn) stopBtn.classList.add("hidden");
     }
@@ -5387,7 +5421,7 @@ async function triggerExternalSync() {
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<span class="btn-icon">🔄</span> Sync Application Statuses`;
+            btn.innerHTML = `${svgIcon("sync")} Sync statuses`;
         }
     }
 }
@@ -5410,7 +5444,7 @@ async function triggerSyncAll() {
         showToast(`⚠️ Could not start Sync All: ${e.message}`, 5000);
     } finally {
         if (btn) {
-            btn.innerHTML = `<span class="btn-icon">🔁</span> Sync All (<span id="sync-all-enabled-count">0</span> enabled)`;
+            btn.innerHTML = `${svgIcon("sync")} Sync all (<span id="sync-all-enabled-count">0</span> enabled)`;
             btn.disabled = false;
             applyFeatureFlags(featureFlags);
         }
@@ -7049,14 +7083,14 @@ function renderActiveTasks(tasks) {
 
     if (badge) {
         badge.innerText = `${tasks.length} Running`;
-        badge.style.color = tasks.length > 0 ? "#89b4fa" : "#a6adc8";
+        badge.classList.toggle("is-active", tasks.length > 0);
     }
 
     if (!tasks || tasks.length === 0) {
         container.innerHTML = `
-            <div class="empty-state" style="padding: 30px 10px; text-align: center;">
-                <span style="font-size: 28px;">☕</span>
-                <p style="color: #6c7086; font-size: 13px; margin-top: 6px;">No active background tasks running right now.</p>
+            <div class="empty-state compact">
+                <svg class="icon icon-xl"><use href="#i-clock"></use></svg>
+                <p>No active background tasks running right now.</p>
             </div>
         `;
         return;
@@ -7066,29 +7100,28 @@ function renderActiveTasks(tasks) {
         const pct = Math.round(t.progress_percentage || 0);
         return `
             <div class="task-progress-card status-${t.status}" id="task-card-${t.task_id}">
-                <div style="display: flex; justify-content: space-between; align-items: flex-start;">
+                <div class="task-progress-head">
                     <div>
-                        <div style="display: flex; align-items: center; gap: 8px;">
-                            <h5 style="font-size: 14px; color: #cdd6f4; font-weight: 600; margin: 0;">${escapeHTML(t.task_name)}</h5>
-                            <span class="badge" style="font-size: 10px; background: rgba(137,180,250,0.15); color: #89b4fa;">#${t.task_id}</span>
+                        <div class="task-progress-title">
+                            <h5>${escapeHTML(t.task_name)}</h5>
+                            <span class="badge">#${t.task_id}</span>
                         </div>
-                        <p style="font-size: 12px; color: #a6adc8; margin: 4px 0 0 0;" id="task-step-label-${t.task_id}">
+                        <p class="task-step" id="task-step-label-${t.task_id}">
                             ${escapeHTML(t.step_label || 'In progress...')}
                         </p>
                     </div>
-                    <button type="button" class="btn btn-xs btn-outline" onclick="cancelTask('${t.task_id}')" style="color: #f38ba8; border-color: rgba(243,139,168,0.35); font-size: 11px;">
-                        ⏹️ Stop Task
-                    </button>
+                    <button type="button" class="btn btn-xs btn-outline btn-danger-ghost"
+                        onclick="cancelTask('${t.task_id}')">Stop</button>
                 </div>
 
                 <div class="task-progress-track">
                     <div class="task-progress-fill" id="task-fill-${t.task_id}" style="width: ${pct}%;"></div>
                 </div>
 
-                <div style="display: flex; justify-content: space-between; font-size: 11px; color: #6c7086;">
-                    <span>📥 <strong style="color: #a6e3a1;">${t.items_discovered || 0}</strong> items found</span>
-                    <span id="task-pct-${t.task_id}"><strong>${pct}%</strong> (${t.current_step}/${t.total_steps} steps)</span>
-                    <span>⏱️ ${t.elapsed_seconds || 0}s elapsed</span>
+                <div class="task-progress-foot">
+                    <span><b>${t.items_discovered || 0}</b> items found</span>
+                    <span id="task-pct-${t.task_id}"><b>${pct}%</b> (${t.current_step}/${t.total_steps} steps)</span>
+                    <span>${t.elapsed_seconds || 0}s elapsed</span>
                 </div>
             </div>
         `;
@@ -7098,17 +7131,22 @@ function renderActiveTasks(tasks) {
 function renderLLMQueueStatus(llm) {
     const depthEl = document.getElementById("queue-depth-metric");
     const workersEl = document.getElementById("queue-workers-metric");
+    const depthChip = document.getElementById("queue-depth-chip");
+    const workersChip = document.getElementById("queue-workers-chip");
     const activeTaskEl = document.getElementById("queue-active-task-name");
     const avgLatEl = document.getElementById("queue-avg-latency");
     const modeBadge = document.getElementById("llm-workers-badge");
 
-    if (depthEl) depthEl.innerText = `${llm.queue_depth || 0} tasks`;
-    if (workersEl) workersEl.innerText = `${llm.max_concurrency || 1} Worker${(llm.max_concurrency || 1) > 1 ? 's' : ''}`;
+    const depthText = `${llm.queue_depth || 0} tasks`;
+    const workersText = `${llm.max_concurrency || 1} Worker${(llm.max_concurrency || 1) > 1 ? 's' : ''}`;
+    if (depthEl) depthEl.innerText = depthText;
+    if (workersEl) workersEl.innerText = workersText;
+    if (depthChip) depthChip.innerText = depthText;
+    if (workersChip) workersChip.innerText = workersText;
     if (activeTaskEl) activeTaskEl.innerText = llm.active_task || "Idle";
     if (avgLatEl) avgLatEl.innerText = `${llm.avg_latency_ms || 0} ms`;
     if (modeBadge) {
         modeBadge.innerText = llm.mode === "cloud" ? "Cloud Dynamic (8 Workers)" : "Local Paced (1 Worker)";
-        modeBadge.style.color = llm.mode === "cloud" ? "#89b4fa" : "#a6e3a1";
     }
 }
 
@@ -7117,7 +7155,7 @@ function renderSchedules(schedules) {
     if (!container) return;
 
     if (!schedules || schedules.length === 0) {
-        container.innerHTML = `<p style="color: #6c7086; font-size: 12px;">No automated schedules configured.</p>`;
+        container.innerHTML = `<p class="tasks-hint">No automated schedules configured.</p>`;
         return;
     }
 
@@ -7127,25 +7165,25 @@ function renderSchedules(schedules) {
 
         return `
             <div class="schedule-row-card">
-                <div style="flex: 1;">
-                    <div style="display: flex; align-items: center; gap: 8px;">
-                        <h5 style="font-size: 13px; color: #cdd6f4; font-weight: 600; margin: 0;">${escapeHTML(s.name)}</h5>
-                        <span class="badge" style="font-size: 10px; background: rgba(203,166,247,0.15); color: #cba6f7;">Every ${s.interval_hours}h</span>
+                <div class="schedule-main">
+                    <div class="schedule-title-row">
+                        <h5>${escapeHTML(s.name)}</h5>
+                        <span class="badge">Every ${s.interval_hours}h</span>
                     </div>
-                    <p style="font-size: 11px; color: #a6adc8; margin: 3px 0 0 0;">${escapeHTML(s.description)}</p>
-                    <div style="display: flex; gap: 14px; font-size: 11px; color: #6c7086; margin-top: 4px;">
-                        <span>Last Run: <strong>${lastRun}</strong> (${s.last_status || 'IDLE'})</span>
-                        <span>Next Trigger: <strong style="color: #89b4fa;">${nextRun}</strong></span>
+                    <p class="schedule-desc">${escapeHTML(s.description)}</p>
+                    <div class="schedule-meta">
+                        <span>Last run: <strong>${lastRun}</strong> (${s.last_status || 'IDLE'})</span>
+                        <span>Next: <strong class="text-accent">${nextRun}</strong></span>
                     </div>
                 </div>
 
-                <div style="display: flex; align-items: center; gap: 12px;">
+                <div class="schedule-actions">
                     <label class="schedule-toggle-switch" title="Toggle automatic execution">
                         <input type="checkbox" ${s.is_enabled ? 'checked' : ''} onchange="toggleSchedule('${s.id}', this.checked)">
                         <span class="schedule-toggle-slider"></span>
                     </label>
                     <button type="button" class="btn btn-xs btn-primary" onclick="runScheduledJobNow('${s.id}')" title="Run now on-demand">
-                        ▶️ Run Now
+                        Run now
                     </button>
                 </div>
             </div>
@@ -7162,20 +7200,20 @@ function renderTasksHistory(tasks) {
     if (countEl) countEl.innerText = `${completedTasks.length} tasks`;
 
     if (completedTasks.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 20px; color: #6c7086;">No completed tasks recorded yet.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" class="table-empty">No completed tasks recorded yet.</td></tr>`;
         return;
     }
 
     tbody.innerHTML = completedTasks.map(t => {
         const completedTime = t.completed_at ? formatTime(t.completed_at) : "-";
-        const statusColor = t.status === "COMPLETED" ? "#a6e3a1" : (t.status === "FAILED" ? "#f38ba8" : "#f9e2af");
+        const statusClass = t.status === "COMPLETED" ? "completed" : (t.status === "FAILED" ? "failed" : "other");
         return `
-            <tr style="border-bottom: 1px solid #28293d;">
-                <td style="padding: 8px 10px; color: #cdd6f4; font-weight: 500;">${escapeHTML(t.task_name)}</td>
-                <td style="padding: 8px 10px;"><span class="badge" style="color: ${statusColor}; border-color: ${statusColor}; font-size: 10px;">${t.status}</span></td>
-                <td style="padding: 8px 10px; color: #a6adc8;">${t.items_discovered || 0} items</td>
-                <td style="padding: 8px 10px; color: #6c7086;">${t.elapsed_seconds || 0}s</td>
-                <td style="padding: 8px 10px; color: #6c7086;">${completedTime}</td>
+            <tr>
+                <td class="task-cell-name">${escapeHTML(t.task_name)}</td>
+                <td><span class="badge task-status task-status-${statusClass}">${t.status}</span></td>
+                <td>${t.items_discovered || 0} items</td>
+                <td>${t.elapsed_seconds || 0}s</td>
+                <td>${completedTime}</td>
             </tr>
         `;
     }).join("");
