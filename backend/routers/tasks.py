@@ -15,9 +15,16 @@ from pydantic import BaseModel
 
 from backend.llm_queue import llm_queue
 from backend.scheduler import ScheduledJobConfig, scheduler
+from backend.shutdown import is_shutdown_requested
 from backend.task_engine import TaskProgress, task_engine
 
 router = APIRouter(tags=["tasks"])
+
+# The stream polls its queue at a short interval so a shutdown signal (which uvicorn only
+# surfaces to the app *after* it has waited for connections) is observed promptly. The
+# heartbeat still goes out every 15 seconds so the connection is not considered idle.
+_SSE_POLL_SECONDS = 1.0
+_SSE_PING_EVERY_POLLS = 15
 
 
 @router.get("/api/tasks", response_model=List[TaskProgress])
@@ -49,15 +56,28 @@ async def task_events_sse(request: Request):
             for task_prog in task_engine.get_active_tasks():
                 yield f"data: {task_prog.model_dump_json()}\n\n"
 
+            polls_since_ping = 0
             while True:
-                if await request.is_disconnected():
+                # ``is_shutdown_requested`` flips on the first SIGINT/SIGTERM, before uvicorn
+                # starts waiting for connections, so one Ctrl-C closes this stream instead of
+                # parking the process until a second one force-quits it.
+                if is_shutdown_requested() or await request.is_disconnected():
                     break
                 try:
-                    # Wait for next event or heartbeat
-                    event_data = await asyncio.wait_for(q.get(), timeout=15.0)
-                    yield f"data: {event_data}\n\n"
+                    # ``None`` is the shutdown sentinel from task_engine.close_subscribers();
+                    # ending the stream normally here keeps a forced stop from logging a
+                    # CancelledError.
+                    event_data = await asyncio.wait_for(q.get(), timeout=_SSE_POLL_SECONDS)
                 except asyncio.TimeoutError:
-                    yield ": ping\n\n"
+                    polls_since_ping += 1
+                    if polls_since_ping >= _SSE_PING_EVERY_POLLS:
+                        polls_since_ping = 0
+                        yield ": ping\n\n"
+                    continue
+                if event_data is None:
+                    break
+                polls_since_ping = 0
+                yield f"data: {event_data}\n\n"
         finally:
             task_engine.unregister_subscriber(q)
             task_engine.clear_event_loop(loop)

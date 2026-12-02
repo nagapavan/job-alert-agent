@@ -10,15 +10,21 @@ Design principles (see plan §/docs):
 """
 import base64
 import html
+from collections import deque
 import json
 import logging
 import math
 import os
+import random
 import re
+import threading
+import time
 import secrets
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from backend.email_shapes import EMAIL_CLASSIFIER_VERSION, cue_clause, cue_regex
 
 logger = logging.getLogger("gmail_client")
 
@@ -38,24 +44,17 @@ GMAIL_STATUS_SENDERS = (
     "from:greenhouse.io OR from:lever.co OR from:ashbyhq.com "
     "OR from:myworkdayjobs.com OR from:workday.com OR from:smartrecruiters.com "
     "OR from:workable.com OR from:icims.com OR from:taleo.net "
+    # Workday's own mail domain (tenant addresses are <company>@myworkday.com); the
+    # myworkdayjobs.com host in a body link is not the sender.
+    "OR from:myworkday.com "
     # LinkedIn *message* notifications (recruiter outreach), not the alert digests.
     "OR from:hit-reply@linkedin.com OR from:inmail-hit-reply@linkedin.com "
     "OR from:messages-noreply@linkedin.com OR from:messaging-digest-noreply@linkedin.com "
     "OR from:googlealerts-noreply@google.com"
 )
 
-GMAIL_STATUS_SUBJECT_CUES = (
-    'OR subject:interview OR subject:offer OR subject:"next steps" '
-    'OR subject:regret OR subject:"not moving forward" '
-    'OR subject:applying OR subject:availability OR subject:scheduling '
-    'OR subject:assessment OR subject:"your application" OR subject:"was viewed" '
-    'OR subject:opportunity OR subject:application '
-    # Employer career-portal digests: "New jobs at <Employer>", "New jobs posted from
-    # careers.<employer>.com", "New job(s) match your search", "Jobs for you", "Top jobs".
-    'OR subject:"new job" OR subject:"new jobs" OR subject:"job match" '
-    'OR subject:"jobs for you" OR subject:"top jobs" OR subject:"match your search" '
-    'OR subject:"open positions" OR subject:"career opportunities" OR subject:"job opportunity"'
-)
+GMAIL_STATUS_SUBJECT_CUES = "OR " + cue_clause()
+
 
 # Alert senders never appear in the status pass, so their volume cannot push status mail out
 # of the window.
@@ -96,6 +95,10 @@ ALERT_MAX_MESSAGES = int(os.environ.get("GMAIL_ALERT_MAX_MESSAGES", "200"))
 # Where the last successful pass left off, so a run does not re-walk the whole window.
 SYNC_STATE_FILE = Path(__file__).resolve().parent.parent / "data" / "gmail_sync_state.json"
 
+# A first run walks its whole window in slices this wide, so one pass can always finish. A slice
+# that hits the message cap is halved (down to one day) instead of being abandoned.
+SLICE_DAYS = int(os.environ.get("GMAIL_SLICE_DAYS", "7"))
+
 
 def is_linkedin_alert_sender(sender: str) -> bool:
     """True for the LinkedIn alert-digest senders (never recruiter message notifications)."""
@@ -114,33 +117,110 @@ def is_google_alerts_sender(sender: str) -> bool:
     return "googlealerts-noreply@google.com" in (sender or "").lower()
 
 
-def _window_clause(after: Optional[str], window_days: int) -> str:
-    """``after:`` from the stored watermark (one day of overlap), else a rolling window.
+def _window_clause(after: Optional[str], window_days: int,
+                   before: Optional[str] = None) -> str:
+    """``after:`` (one day of overlap) and an optional ``before:`` for a backfill slice.
 
-    Gmail's ``after:`` is day-granular, so the previous day is re-scanned; ``ProcessedEmail``
-    dedup makes the overlap free.
+    Gmail's ``after:``/``before:`` are day-granular, so the previous day is re-scanned;
+    ``ProcessedEmail`` dedup makes the overlap free. ``before`` closes the slice so a 90-day
+    backfill can be read a week at a time instead of in one impossible pass.
     """
+    clause = f"newer_than:{max(1, window_days)}d"
     if after:
         try:
             since = datetime.strptime(str(after)[:10], "%Y-%m-%d").date() - timedelta(days=1)
-            return f"after:{since:%Y/%m/%d}"
+            clause = f"after:{since:%Y/%m/%d}"
         except ValueError:
             logger.warning(f"Gmail watermark '{after}' is not a date; using a rolling window.")
-    return f"newer_than:{max(1, window_days)}d"
+    if before:
+        try:
+            until = datetime.strptime(str(before)[:10], "%Y-%m-%d").date()
+            clause = f"{clause} before:{until:%Y/%m/%d}"
+        except ValueError:
+            logger.warning(f"Gmail slice end '{before}' is not a date; ignoring it.")
+    return clause
 
 
-def build_status_query(after: Optional[str] = None, window_days: int = STATUS_WINDOW_DAYS) -> str:
+def _extra_senders_clause(extra: Optional[List[str]] = None) -> str:
+    """Extra employer domains: the env list plus the operator's saved settings.
+
+    ``GMAIL_EXTRA_SENDERS`` stays supported for scripted installs; the UI writes the same list
+    into Gmail settings so a fresh install can configure it without environment variables.
+    """
+    raw = os.environ.get("GMAIL_EXTRA_SENDERS", "")
+    domains = [d.strip() for d in raw.split(",") if d.strip()]
+    for domain in extra or []:
+        domain = domain.strip()
+        if domain and domain not in domains:
+            domains.append(domain)
+    return " ".join(f"OR from:{domain}" for domain in domains)
+
+
+# A user label is the operator's own filing system; one whose name reads as jobs/applications
+# catches confirmations whose sender domain is an unknown employer and whose subject wording no
+# cue recognises. There is no per-company onboarding: the label already exists.
+_JOB_LABEL_RE = re.compile(r"job|application|career|recruit|opportunit", re.I)
+_LABEL_CACHE: Dict[str, Any] = {"at": 0.0, "labels": []}
+LABEL_CACHE_SECONDS = 3600
+
+
+def discover_job_labels(service) -> List[str]:
+    """User labels that look like application mail, cached for an hour.
+
+    Read-only and cheap (one ``labels.list``); a failure just means the label source is absent.
+    """
+    now = time.time()
+    if now - float(_LABEL_CACHE.get("at") or 0.0) < LABEL_CACHE_SECONDS:
+        return list(_LABEL_CACHE.get("labels") or [])
+    labels: List[str] = []
+    try:
+        response = service.users().labels().list(userId="me").execute()
+        for item in (response or {}).get("labels", []):
+            name = (item.get("name") or "").strip()
+            if not name or item.get("type") == "system":
+                continue
+            if _JOB_LABEL_RE.search(name):
+                labels.append(name)
+    except Exception as exc:  # noqa: BLE001 - an unavailable label list is not a sync failure
+        logger.debug(f"Gmail label discovery skipped: {exc}")
+        labels = []
+    _LABEL_CACHE.update({"at": now, "labels": labels})
+    return labels
+
+
+def _labels_clause(extra: Optional[List[str]] = None) -> str:
+    """Gmail labels as a source: the opt-in env list plus auto-discovered job labels.
+
+    Labels are operator-chosen; the env list stays empty unless configured, and discovery only
+    contributes names that read as job/application labels.
+    """
+    raw = os.environ.get("GMAIL_STATUS_LABELS", "")
+    labels = [label.strip() for label in raw.split(",") if label.strip()]
+    for label in extra or []:
+        if label.strip() and label.strip() not in labels:
+            labels.append(label.strip())
+    return " OR ".join(f'label:"{label}"' if " " in label or "/" in label else f"label:{label}"
+                       for label in labels)
+
+
+def build_status_query(after: Optional[str] = None, window_days: int = STATUS_WINDOW_DAYS,
+                       before: Optional[str] = None,
+                       labels: Optional[List[str]] = None,
+                       extra_senders: Optional[List[str]] = None) -> str:
     """Narrow query for application status mail and recruiter outreach."""
-    window = _window_clause(after, window_days)
-    return (
-        f"{window} ({GMAIL_STATUS_SENDERS} {GMAIL_STATUS_SUBJECT_CUES}) "
-        f"{GMAIL_STATUS_EXCLUDES}"
-    )
+    window = _window_clause(after, window_days, before)
+    sources = (f"{GMAIL_STATUS_SENDERS} {GMAIL_STATUS_SUBJECT_CUES} "
+               f"{_extra_senders_clause(extra_senders)}").strip()
+    label_clause = _labels_clause(labels)
+    if label_clause:
+        sources = f"({sources}) OR {label_clause}"
+    return f"{window} ({sources}) {GMAIL_STATUS_EXCLUDES}"
 
 
-def build_alert_query(after: Optional[str] = None, window_days: int = ALERT_WINDOW_DAYS) -> str:
+def build_alert_query(after: Optional[str] = None, window_days: int = ALERT_WINDOW_DAYS,
+                      before: Optional[str] = None) -> str:
     """Narrow query for alert digests only (their own window and cap)."""
-    window = _window_clause(after, window_days)
+    window = _window_clause(after, window_days, before)
     return f"{window} ({GMAIL_ALERT_SENDERS})"
 
 
@@ -311,8 +391,76 @@ def build_service(client_id: str, client_secret: str, refresh_token: str):
         raise
 
 
+
+
+# --- per-user quota pacing ---------------------------------------------------------------
+# Gmail's per-user budget is 6,000 units/minute; a metadata get is 20, a full body 60, a list 5.
+# Retrying at the wall is what produced the 20s/40s/60s ladder, so stay under a budget instead.
+_UNIT_LEDGER: deque = deque()      # (monotonic timestamp, units)
+_LEDGER_LOCK = threading.Lock()
+
+
+def _units_per_minute() -> int:
+    return int(os.environ.get("GMAIL_UNITS_PER_MINUTE", "5000"))
+
+
+def _pace(units: int) -> None:
+    """Blocks until spending ``units`` keeps the rolling minute inside the budget."""
+    budget = _units_per_minute()
+    while True:
+        now = time.monotonic()
+        with _LEDGER_LOCK:
+            while _UNIT_LEDGER and now - _UNIT_LEDGER[0][0] >= 60:
+                _UNIT_LEDGER.popleft()
+            spent = sum(entry[1] for entry in _UNIT_LEDGER)
+            if not _UNIT_LEDGER or spent + units <= budget:
+                _UNIT_LEDGER.append((now, units))
+                return
+            wait = 60 - (now - _UNIT_LEDGER[0][0]) + 0.05
+        time.sleep(max(0.05, min(wait, 5.0)))
+
+
+def _reset_ledger() -> None:
+    """Test helper: forget everything the ledger has spent."""
+    with _LEDGER_LOCK:
+        _UNIT_LEDGER.clear()
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    """True for the transient per-minute quota rejection, not for a permission/quota-limit error.
+
+    Gmail returns 403 with ``reason: rateLimitExceeded`` (or 429) when the per-user per-minute
+    budget is spent; retrying after a pause succeeds. ``dailyLimitExceeded`` is a real ceiling and
+    is left to fail.
+    """
+    text = str(exc).lower()
+    if "dailylimitexceeded" in text or "quotaexceeded" in text and "per user" not in text:
+        return False
+    return any(marker in text for marker in ("ratelimitexceeded", "userratelimitexceeded",
+                                              "429", "too many requests"))
+
+def _execute_api(request, retries: int = 3, units: int = 20):
+    """Executes a Google API request, retrying the transient per-minute quota rejection.
+
+    One run can spend the per-user budget (6,000 units/minute; a metadata ``get`` is 20). Without
+    this, the first 403 aborted the whole pass; the library's own retry path never engages because
+    ``execute()`` defaults to ``num_retries=0``.
+    """
+    backoff = float(os.environ.get("GMAIL_QUOTA_BACKOFF_SECONDS", "20"))
+    for attempt in range(retries + 1):
+        _pace(units)
+        try:
+            return request.execute()
+        except Exception as exc:  # noqa: BLE001 - re-raised unless it is the quota rejection
+            if attempt >= retries or not _is_quota_error(exc):
+                raise
+            delay = backoff * (2 ** attempt) + random.uniform(0, 1)
+            logger.warning(f"Gmail quota rejection; retrying in {delay:.1f}s "
+                           f"(attempt {attempt + 1}/{retries}).")
+            time.sleep(delay)
+
 def get_profile_email(service) -> str:
-    profile = service.users().getProfile(userId="me").execute()
+    profile = _execute_api(service.users().getProfile(userId="me"), units=1)
     return profile.get("emailAddress", "")
 
 
@@ -322,10 +470,10 @@ def list_message_ids(service, query: str = GMAIL_QUERY, max_results: int = PAGE_
     ids: List[str] = []
     token: Optional[str] = None
     for _ in range(max(1, max_pages)):
-        resp = service.users().messages().list(
+        resp = _execute_api(service.users().messages().list(
             userId="me", q=query, maxResults=max_results, pageToken=token,
             fields="messages/id,nextPageToken",
-        ).execute()
+        ), units=5)
         ids.extend(m.get("id") for m in (resp.get("messages") or []) if m.get("id"))
         token = resp.get("nextPageToken")
         if not token:
@@ -335,11 +483,11 @@ def list_message_ids(service, query: str = GMAIL_QUERY, max_results: int = PAGE_
 
 def fetch_message_metadata(service, message_id: str) -> Dict[str, str]:
     """Fetches only headers + snippet (metadata format) for a message."""
-    msg = service.users().messages().get(
+    msg = _execute_api(service.users().messages().get(
         userId="me", id=message_id, format="metadata",
         metadataHeaders=["From", "Subject", "Date"],
         fields="id,threadId,snippet,payload/headers",
-    ).execute()
+    ), units=20)
     headers = {h.get("name", "").lower(): h.get("value", "")
                for h in (msg.get("payload", {}) or {}).get("headers", [])}
     return {
@@ -408,20 +556,16 @@ def fetch_message_body(service, message_id: str, max_chars: int = 6000) -> str:
     Used only for opportunity-classified mail (issue #82) so a recruiter's JD can be scored
     against the resume. Bounded to ``max_chars`` and never stores raw HTML.
     """
-    msg = service.users().messages().get(
+    msg = _execute_api(service.users().messages().get(
         userId="me", id=message_id, format="full", fields="payload",
-    ).execute()
+    ), units=60)
     text = _extract_payload_text(msg.get("payload", {}) or {})
     # Collapse the trailing quoted reply history / signature clutter where cheaply possible.
     text = re.split(r"(?i)\n(?:on .{0,120}wrote:|-----original message-----|from:\s)", text)[0]
     return text[:max_chars].strip()
 
 
-_STATUS_SUBJECT_CUE_RE = re.compile(
-    r"\b(?:interview|screening|screen|rejection|rejected|regret|not\s+moving\s+forward|"
-    r"offer|application|next\s+steps|schedul\w*|availability|assessment)\b",
-    re.I,
-)
+_STATUS_SUBJECT_CUE_RE = cue_regex()
 
 
 def _thread_is_linked(db, thread_id: str) -> bool:
@@ -441,7 +585,38 @@ def _thread_is_linked(db, thread_id: str) -> bool:
         return False
 
 
-def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+
+# One sync at a time. Two overlapping runs each spend the per-user quota and each stage the same
+# review cards, so the second one fails at commit and doubles the API cost.
+_SYNC_GATE = threading.Lock()
+
+
+class GmailSyncBusy(RuntimeError):
+    """Raised when a Gmail sync is already running; the caller should skip, not fail."""
+
+
+def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
+                   state_out: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Runs one Gmail sync, or raises :class:`GmailSyncBusy` if one is already in flight.
+
+    The body lives in ``_run_gmail_sync``; this wrapper only owns the single-flight gate so two
+    triggers (the sync-all stage and the background task) cannot overlap.
+    """
+    if not _SYNC_GATE.acquire(blocking=False):
+        raise GmailSyncBusy("A Gmail sync is already running; this run was skipped.")
+    try:
+        return _run_gmail_sync(db, stats=stats, state_out=state_out)
+    finally:
+        _SYNC_GATE.release()
+
+
+def _utc_today():
+    """Seam for the backfill-window arithmetic so date-dependent tests can pin the calendar."""
+    return datetime.now(timezone.utc).date()
+
+
+def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
+                    state_out: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
     Runs the opt-in Gmail API sync in two passes (status/outreach, then alert digests).
     Returns classified application events (interview/rejection/application_received plus
@@ -451,6 +626,12 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
     ``stats`` (optional) is filled with ``messages_matched`` / ``new_processed`` (and the
     per-pass counts) so the caller can persist an honest operation record instead of
     guessing from the event count.
+
+    ``state_out`` (optional) receives the advanced per-pass cursors. This function never writes
+    the sync-state file itself: the caller persists it **after** its own ``db.commit()``. Writing
+    the cursor before the commit meant an aborted run (a quota 403 in the second pass) rolled back
+    its ``ProcessedEmail`` marks but kept the advanced ``after:`` date, so those messages fell
+    outside every later window and were lost.
     """
     from backend.config import get_gmail_settings
     from backend.database import ProcessedEmail
@@ -459,6 +640,8 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
         extract_company_and_role_from_email_header,
         parse_google_alerts_digest,
         parse_linkedin_alert_cards,
+        _is_ats_or_freemail_domain,
+        _is_freemail_domain,
         _sender_domain,
     )
 
@@ -470,16 +653,18 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
 
     events: List[Dict[str, Any]] = []
     new_count = 0
+    unattributed = 0
     seen_ids: set = set()
 
     def process(mid: str) -> None:
-        nonlocal new_count
+        nonlocal new_count, unattributed
         # A message can match both passes; pending rows are not query-visible with
         # autoflush off, so dedupe within the run as well as against ProcessedEmail.
         if mid in seen_ids:
             return
         seen_ids.add(mid)
-        if db.query(ProcessedEmail).filter(ProcessedEmail.message_id == mid).first():
+        seen = db.query(ProcessedEmail).filter(ProcessedEmail.message_id == mid).first()
+        if seen is not None and int(seen.classifier_version or 0) >= EMAIL_CLASSIFIER_VERSION:
             return
         meta = fetch_message_metadata(service, mid)
         cls = classify_email(meta["subject"], meta["snippet"], meta["sender"])
@@ -502,7 +687,13 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
                 meta["subject"], meta["snippet"], meta["sender"]
             )
             company = extracted.get("company")
-            if company:
+            # A relay hides the employer, so "no company" here is not "not an application":
+            # emit the event and let the relay parser name the employer. Dropping it before
+            # that step is why "Application Successful: <Employer> - …" mails vanished.
+            relay_domain = _sender_domain(meta["sender"])
+            relay_sender = bool(relay_domain) and _is_ats_or_freemail_domain(relay_domain) \
+                and not _is_freemail_domain(relay_domain)
+            if company or relay_sender:
                 events.append({
                     "company": company,
                     "domain": _sender_domain(meta["sender"]),
@@ -575,8 +766,24 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
                     "thread_id": meta.get("thread_id") or "",
                 })
                 processed = True
+        if not processed and _STATUS_SUBJECT_CUE_RE.search(meta["subject"] or ""):
+            # Silence here is how a real interview invitation disappears: record why.
+            unattributed += 1
+            reason = ("no-company" if classification in STATUS_EVENT_TYPES
+                      else "classified-general")
+            logger.info(
+                "Gmail status mail produced no event (%s): '%s'",
+                reason, (meta["subject"] or "")[:60],
+            )
         if processed:
-            db.add(ProcessedEmail(message_id=mid))
+            if seen is not None:
+                # A message decided by an older vocabulary was re-read and still produced an
+                # event; stamp it so the next run dedupes it again.
+                seen.classifier_version = EMAIL_CLASSIFIER_VERSION
+            else:
+                db.add(ProcessedEmail(
+                    message_id=mid, classifier_version=EMAIL_CLASSIFIER_VERSION
+                ))
             new_count += 1
 
     state = load_sync_state()
@@ -584,40 +791,98 @@ def run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None) -> List[Dict[str,
     alerts_had_watermark = bool((state.get("alerts") or {}).get("after"))
     matched = 0
     per_pass: Dict[str, int] = {}
-    for pass_name, query, cap in (
-        ("status", build_status_query((state.get("status") or {}).get("after")), STATUS_MAX_MESSAGES),
-        ("alerts", build_alert_query((state.get("alerts") or {}).get("after")), ALERT_MAX_MESSAGES),
-    ):
-        ids = list_message_ids_for(service, query, cap)
-        per_pass[pass_name] = len(ids)
-        matched += len(ids)
-        for mid in ids:
-            process(mid)
-        # Advance the watermark only for a pass that ran to completion. A failure above raises
-        # before this point; a pass that hit its cap has not seen the rest of the window, so
-        # advancing would skip everything older than today permanently.
-        if len(ids) >= cap:
-            logger.warning(
-                f"Gmail {pass_name} pass hit its cap ({cap}); keeping the previous watermark so "
-                "the remainder of the window is read next run."
-            )
-            truncated_passes.append(pass_name)
-            continue
-        now = datetime.now(timezone.utc)
-        state[pass_name] = {"after": now.date().isoformat(), "synced_at": now.isoformat()}
-        save_sync_state(state)
+    backfill_passes: Dict[str, bool] = {}
+    today = _utc_today()
+    # The operator's own job/application labels, if any: a sender domain the allowlist cannot
+    # know (an unknown employer) still reaches the classifier.
+    configured_labels = [label.strip() for label in
+                         (settings.get("status_labels") or "").split(",") if label.strip()]
+    job_labels = list(dict.fromkeys(discover_job_labels(service) + configured_labels))
+    extra_senders = [domain.strip() for domain in
+                     (settings.get("extra_senders") or "").split(",") if domain.strip()]
 
-    db.flush()
-    if stats is not None:
-        stats["messages_matched"] = matched
-        stats["new_processed"] = new_count
-        stats["status_messages_matched"] = per_pass.get("status", 0)
-        stats["alert_messages_matched"] = per_pass.get("alerts", 0)
-        # A first run that matches no alert mail means the query/scope is wrong, not that
-        # the mailbox is quiet: the caller uses this to decide on the browser fallback.
-        stats["alerts_had_watermark"] = alerts_had_watermark
-        # Passes that hit their cap: the caller can tell a complete window from a partial one.
-        stats["truncated_passes"] = truncated_passes
+    def _window(pass_name: str, window_days: int) -> Dict[str, Any]:
+        """Resolves this pass's window: a backfill slice, or the steady-state watermark.
+
+        First run: start at the window floor and walk forward in ``SLICE_DAYS`` slices, so the
+        pass always finishes. Once the last slice reaches today, the cursor collapses to the
+        open-ended watermark the steady state uses.
+        """
+        entry = dict(state.get(pass_name) or {})
+        slice_days = max(1, int(entry.get("slice_days") or SLICE_DAYS))
+        if entry.get("backfill"):
+            after = str(entry.get("after") or (today - timedelta(days=window_days)).isoformat())
+            before = min(datetime.strptime(after[:10], "%Y-%m-%d").date() + timedelta(days=slice_days),
+                         today).isoformat()
+            return {"after": after, "before": before, "backfill": True, "slice_days": slice_days}
+        if entry.get("after"):
+            return {"after": str(entry["after"]), "before": None, "backfill": False,
+                    "slice_days": slice_days}
+        floor = (today - timedelta(days=window_days)).isoformat()
+        return {"after": floor,
+                "before": min(today - timedelta(days=window_days) + timedelta(days=slice_days),
+                              today).isoformat(),
+                "backfill": True, "slice_days": slice_days}
+
+    try:
+        for pass_name, window_days, cap, build in (
+            ("status", STATUS_WINDOW_DAYS, STATUS_MAX_MESSAGES, build_status_query),
+            ("alerts", ALERT_WINDOW_DAYS, ALERT_MAX_MESSAGES, build_alert_query),
+        ):
+            window = _window(pass_name, window_days)
+            backfill_passes[pass_name] = bool(window["backfill"])
+            kwargs: Dict[str, Any] = {"window_days": window_days, "before": window["before"]}
+            if pass_name == "status":
+                kwargs["labels"] = job_labels
+                kwargs["extra_senders"] = extra_senders
+            query = build(window["after"], **kwargs)
+            ids = list_message_ids_for(service, query, cap)
+            per_pass[pass_name] = len(ids)
+            matched += len(ids)
+            for mid in ids:
+                process(mid)
+            now = datetime.now(timezone.utc)
+            if len(ids) >= cap:
+                # The slice was too wide to finish: halve it and keep the same start. At one day
+                # there is nothing left to halve, so the cursor holds and the next run re-reads.
+                narrowed = dict(window)
+                narrowed["slice_days"] = max(1, window["slice_days"] // 2)
+                state[pass_name] = {**narrowed, "synced_at": now.isoformat()}
+                logger.warning(
+                    f"Gmail {pass_name} pass hit its cap ({cap}); "
+                    f"{'narrowing the slice to %d day(s)' % narrowed['slice_days'] if window['backfill'] else 'keeping the previous cursor'}."
+                )
+                truncated_passes.append(pass_name)
+                continue
+            if window["backfill"] and window["before"] and window["before"] < today.isoformat():
+                # Slice done, more of the window remains: advance to its end.
+                state[pass_name] = {
+                    "after": window["before"], "backfill": True,
+                    "slice_days": window["slice_days"], "synced_at": now.isoformat(),
+                }
+            else:
+                state[pass_name] = {"after": today.isoformat(), "synced_at": now.isoformat()}
+        db.flush()
+    finally:
+        # The counts are the run's record even when a later pass fails, so "0 messages matched"
+        # can never again describe a run that read hundreds.
+        if stats is not None:
+            stats["messages_matched"] = matched
+            stats["new_processed"] = new_count
+            stats["status_messages_matched"] = per_pass.get("status", 0)
+            stats["alert_messages_matched"] = per_pass.get("alerts", 0)
+            # A first run that matches no alert mail means the query/scope is wrong, not that
+            # the mailbox is quiet: the caller uses this to decide on the browser fallback.
+            stats["alerts_had_watermark"] = alerts_had_watermark
+            # Passes that hit their cap: the caller can tell a complete window from a partial one.
+            stats["truncated_passes"] = truncated_passes
+            stats["backfill_passes"] = backfill_passes
+            stats["unattributed"] = unattributed
+    if state_out is not None:
+        # Reached only when every pass ran to completion; a raise above leaves it untouched so
+        # the caller persists nothing.
+        state_out.clear()
+        state_out.update(state)
     logger.info(
         f"Gmail API sync: {matched} messages matched "
         f"({per_pass.get('status', 0)} status/outreach, {per_pass.get('alerts', 0)} alerts), "
@@ -656,4 +921,7 @@ def get_status() -> Dict[str, Any]:
         ),
         "scopes": GMAIL_SCOPES,
         "redirect_uri": GMAIL_REDIRECT_URI,
+        # User-configured sources (non-secret): shown in Settings → Gmail.
+        "status_labels": s["status_labels"] or "",
+        "extra_senders": s["extra_senders"] or "",
     }

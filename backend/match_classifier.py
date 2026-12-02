@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Tuple, List
 
-from backend import section_intent
+from backend import jd_signals, section_intent
 
 logger = logging.getLogger("match_classifier")
 
@@ -225,10 +225,7 @@ from backend.skill_taxonomy import (
 # Higher rank satisfies a lower education requirement (Masters meets Bachelor's, not vice versa).
 _EDU_RANK = {"high_school": 0, "associate": 1, "bachelor": 2, "master": 3, "phd": 4}
 
-_SENIORITY_RANK = {
-    "intern": 0, "junior": 1, "mid": 2, "senior": 3, "lead": 4,
-    "staff": 5, "principal": 6, "manager": 7, "director": 8,
-}
+_SENIORITY_RANK = jd_signals.SENIORITY_RANK
 
 # A job title is not a skill requirement. Residual mining can credit the posting's own title
 # (e.g. "Senior Staff Engineer") whenever the resume contains it, which both adds a bogus

@@ -1266,3 +1266,99 @@ def test_generate_text_omits_timeout_by_default():
         ai_helper.generate_text("sys", "user")
     assert "timeout" not in mock_submit.call_args.kwargs
 
+
+
+def test_company_match_is_word_bounded():
+    from backend.ai_helper import _companies_match
+
+    assert _companies_match("Micron", "Micron Technology")
+    assert _companies_match("Google LLC", "google")
+    assert not _companies_match("Meta", "Metabase")
+
+
+def test_a_title_shaped_company_is_not_indexed(db_session):
+    """A role captured as the employer would scope the rule to a company that does not exist."""
+    from backend.ai_helper import index_dismissed_job_pattern
+
+    assert index_dismissed_job_pattern(
+        job_title="Staff Backend Engineer",
+        job_description="",
+        db=db_session,
+        company_name="Senior Software Engineer",
+    ) is None
+
+
+def test_reconsidering_a_dismissal_retires_its_rule(db_session):
+    from backend.ai_helper import index_dismissed_job_pattern, retire_dismissed_job_pattern
+    from backend.database import DismissedJobPattern
+
+    index_dismissed_job_pattern(
+        job_title="Staff Backend Engineer", job_description="", db=db_session,
+        company_name="Acme",
+    )
+    db_session.commit()
+    assert db_session.query(DismissedJobPattern).count() == 1
+
+    removed = retire_dismissed_job_pattern(db_session, "Staff Backend Engineer", "Acme")
+    db_session.commit()
+    assert removed == 1
+    assert db_session.query(DismissedJobPattern).count() == 0
+
+
+def _dismiss(db, title, description="", company="Acme"):
+    from backend.ai_helper import index_dismissed_job_pattern
+
+    index_dismissed_job_pattern(
+        job_title=title, job_description=description, db=db, company_name=company
+    )
+
+
+def test_skip_suggestions_need_repetition(db_session):
+    from backend.ai_helper import suggest_skip_topics
+
+    _dismiss(db_session, "Platform Engineer", "You will run Kubernetes in production.")
+    _dismiss(db_session, "Backend Engineer", "Kubernetes operators and Helm charts.")
+    _dismiss(db_session, "Data Engineer", "Spark and Airflow pipelines.")
+    db_session.commit()
+
+    topics = {item["topic"]: item for item in suggest_skip_topics(db_session)}
+    assert topics["kubernetes"]["count"] == 2
+    assert topics["kubernetes"]["kind"] == "skill"
+    assert "spark" not in topics
+
+
+def test_skip_suggestions_respect_existing_topics(db_session):
+    from backend.ai_helper import suggest_skip_topics
+    from backend.database import get_user_preferences
+
+    pref = get_user_preferences(db_session)
+    pref.skip_topics = "kubernetes"
+    _dismiss(db_session, "Platform Engineer", "Kubernetes everywhere.")
+    _dismiss(db_session, "Backend Engineer", "Kubernetes again.")
+    db_session.commit()
+
+    assert all(item["topic"] != "kubernetes" for item in suggest_skip_topics(db_session))
+
+
+def test_skip_suggestions_are_not_applied(db_session):
+    from backend.ai_helper import suggest_skip_topics
+    from backend.database import get_user_preferences
+
+    _dismiss(db_session, "Platform Engineer", "Kubernetes.")
+    _dismiss(db_session, "Backend Engineer", "Kubernetes.")
+    db_session.commit()
+
+    suggest_skip_topics(db_session)
+    assert not (get_user_preferences(db_session).skip_topics or "")
+
+
+def test_skip_suggestions_include_a_repeated_title_phrase(db_session):
+    from backend.ai_helper import suggest_skip_topics
+
+    _dismiss(db_session, "Senior Technical Writer")
+    _dismiss(db_session, "Technical Writer II")
+    db_session.commit()
+
+    topics = {item["topic"]: item for item in suggest_skip_topics(db_session)}
+    assert topics["technical writer"]["count"] == 2
+    assert topics["technical writer"]["kind"] == "title"

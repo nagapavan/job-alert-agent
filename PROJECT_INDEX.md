@@ -90,6 +90,9 @@ Quick-lookup reference for locating where changes should be made.
 ### `backend/shutdown.py`
 **Responsibility:** Bounded graceful drain on the ASGI shutdown lifecycle.
 - `run_shutdown` (idempotent) / `is_shutting_down` / `DRAIN_DEADLINE_SECONDS`.
+- `note_shutdown_signal` / `is_shutdown_requested` — first-signal notice used by the SSE stream and
+  set by `main._install_shutdown_signal_hook`; separate from the one-shot drain flag. See
+  `DESIGN.md` §12.11.
 - Drain order: `scheduler.stop()` → `task_engine.cancel_all()` → `llm_queue.stop()` → `clean_stale_profile_locks()` **last**.
 - **Never register signal handlers** here — uvicorn owns SIGTERM/SIGINT and firing the lifecycle is enough; custom handlers broke `--reload` three ways. See `DESIGN.md` §12.11.
 

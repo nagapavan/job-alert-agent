@@ -59,6 +59,45 @@ def test_the_three_startup_handlers_are_one_lifespan():
     assert "_graceful_shutdown_drain()" in source
 
 
+# ---------------------------------------------------------------- clean-exit contract
+#
+# uvicorn waits for open connections *before* it sends the ASGI lifespan shutdown, so the
+# lifespan drain cannot unblock that wait. These guards fail if a future change removes the
+# first-signal notice or stops the SSE stream from observing it. See DESIGN.md §12.11.
+
+def test_the_lifespan_installs_the_first_signal_hook():
+    import inspect
+
+    from backend import main as main_module
+
+    source = inspect.getsource(main_module._lifespan)
+    assert "_install_shutdown_signal_hook()" in source
+
+
+def test_the_hook_chains_and_never_replaces_uvicorn():
+    """Only uvicorn's own handler is wrapped, and it is still called afterwards."""
+    import inspect
+
+    from backend import main as main_module
+
+    source = inspect.getsource(main_module._install_shutdown_signal_hook)
+    assert "note_shutdown_signal()" in source
+    assert "chained[signum](signum, frame)" in source
+    assert "_uvicorn_owns_signal" in source
+
+
+def test_the_sse_stream_checks_the_first_signal_flag():
+    import inspect
+
+    from backend.routers import tasks
+
+    source = inspect.getsource(tasks.task_events_sse)
+    assert "is_shutdown_requested()" in source
+    # The poll must stay short enough that one signal ends the stream promptly.
+    assert "timeout=_SSE_POLL_SECONDS" in source
+    assert tasks._SSE_POLL_SECONDS <= 2.0
+
+
 def test_the_lifespan_runs_startup_then_drain(monkeypatch):
     """Startup work happens before the server serves, and the drain runs after it stops."""
     import asyncio
@@ -73,9 +112,10 @@ def test_the_lifespan_runs_startup_then_drain(monkeypatch):
     monkeypatch.setattr(
         main_module, "_recover_queued_linkedin_scans", lambda: calls.append("recover")
     )
-    monkeypatch.setattr(
-        main_module, "_graceful_shutdown_drain", lambda: calls.append("drain")
-    )
+    async def fake_drain():
+        calls.append("drain")
+
+    monkeypatch.setattr(main_module, "_graceful_shutdown_drain", fake_drain)
 
     async def run():
         async with main_module._lifespan(main_module.app):

@@ -1042,3 +1042,61 @@ def test_portal_info_no_longer_invents_a_domain():
     info = extract_portal_info_from_job_url("not a url", "Acme Technologies")
 
     assert not info or not info.get("domain")
+
+
+def test_invitation_subject_keeps_the_role_and_drops_the_greeting():
+    """`<type> Invite - <Employer> - <Role>-<City> - Hi <Name> …` is a common recruiter shape.
+
+    The greeting used to be captured as part of the title, so the title-overlap match failed and
+    the interview was staged instead of applied.
+    """
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Interview Invite - Acme - Principal Software Architect-Hyderabad - Hi Ada We are pleased",
+        "",
+        "Recruiter <recruiter@acme.com>",
+    )
+    assert extracted["role"] == "Principal Software Architect"
+    assert extracted["location"] == "Hyderabad"
+
+
+def test_dash_separated_relay_header_resolves_employer_and_full_role():
+    """Job-board subjects read "<notice> - <Company> - <Role> - <Team>"."""
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Unpublished Job Notification - Acme - Product Developer III - Backend Engineering",
+        "This is regarding your application for the posting - Acme - Product Developer III - Backend Engineering",
+        "hirist.tech <info@hirist.tech>",
+    )
+    assert extracted["company"] == "Acme"
+    assert extracted["role"] == "Product Developer III - Backend Engineering"
+
+
+def test_a_leading_notice_segment_is_never_the_employer():
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Interview invitation - Globex - Staff Data Engineer", "", "recruiter@globex.test"
+    )
+    assert extracted["company"] == "Globex"
+    assert extracted["role"] == "Staff Data Engineer"
+
+
+def test_prose_receipts_name_the_full_role():
+    from backend.scraper import extract_company_and_role_from_email_header
+
+    lyric = extract_company_and_role_from_email_header(
+        "Thanks for applying to Acme! - Hi Candidate! Thanks for applying to Principal "
+        "Software Engineer - Data at Acme — we're excited to hear from you.",
+        "", "Acme Hiring Team <careers@acme.test>",
+    )
+    assert lyric["company"] == "Acme"
+    assert lyric["role"] == "Principal Software Engineer - Data"
+
+    workday = extract_company_and_role_from_email_header(
+        "Great News! We've Received Your Application for the Software Engineering PMTS "
+        "(NodeJs, Javascript, Distributed Systems) Position", "", "acme@myworkday.com",
+    )
+    assert workday["role"] == "Software Engineering PMTS (NodeJs, Javascript, Distributed Systems)"

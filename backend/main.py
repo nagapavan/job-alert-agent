@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import json
 import logging
@@ -27,8 +28,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-
+from backend.score_provenance import (
+    SCORING_VERSION,
+    looks_like_real_jd,
+    score_input_hash,
+)
 from backend import channel_status
 from backend import linkedin_scan_queue
 from backend.job_scoring import (  # noqa: F401 - re-exported for tests
@@ -83,6 +89,11 @@ def _apply_score_provenance(job_out: "JobOut", job: "Job", ctx: dict) -> "JobOut
     (decision on #56) so the existing feed is not retroactively marked degraded.
     """
     fingerprint = getattr(job, "scored_resume_fingerprint", None)
+    stored_hash = getattr(job, "score_input_hash", None)
+    active_fingerprint = ctx.get("active_fingerprint")
+    if stored_hash and active_fingerprint:
+        expected = score_input_hash(job.description or "", active_fingerprint)
+        job_out.score_input_stale = expected != stored_hash
     if not fingerprint:
         job_out.score_resume_state = "current"
         return job_out
@@ -152,6 +163,8 @@ from backend.ai_helper import (
     generate_interview_questions,
     generate_text,
     index_dismissed_job_pattern,
+    retire_dismissed_job_pattern,
+    suggest_skip_topics,
     parse_resume_to_json,
 )
 from backend.chat_agent import CareerChatAgent
@@ -181,6 +194,7 @@ from backend.database import (
     DEFAULT_EXCLUDED_COMPANIES,
     ApplicationEvent,
     Company,
+    DismissedJobPattern,
     Job,
     OperationLog,
     Resume,
@@ -194,6 +208,7 @@ from backend.database import (
     get_db,
     get_feature_flags,
     get_scoring_config,
+    get_ui_state,
     get_user_preferences,
     has_consent,
     init_db,
@@ -202,6 +217,7 @@ from backend.database import (
 )
 from backend.llm_queue import LLMPriority
 from backend.matchers import check_title_match
+from backend.workflow import build_workflow
 from backend.match_scoring import ScoringConfig
 from backend.observability import sanitize_log_details, setup_observability  # noqa: F401 - re-exported for tests
 from backend.parser import (
@@ -261,6 +277,7 @@ from backend.scraper import (
     probe_smartrecruiters_job_active,
     _is_ats_or_freemail_domain,
     _is_freemail_domain,
+    looks_like_role,
 )
 from backend.requisition import extract_requisition_id
 from backend.task_engine import CancellationToken, task_engine
@@ -269,10 +286,68 @@ from backend.title_parser import (
     safe_company_name as _safe_company_name,
 )
 
-# Graceful shutdown is driven entirely by the ASGI lifespan (see `_lifespan` below). We
-# deliberately do NOT register our own signal handlers: uvicorn owns SIGTERM/SIGINT and calls the
-# lifespan on every exit path (--reload child, --workers, standalone). See backend/shutdown.py for
-# why.
+# Graceful shutdown is driven by the ASGI lifespan (see `_lifespan` below). uvicorn owns
+# SIGTERM/SIGINT, and we never replace its handler. `_install_shutdown_signal_hook` chains a
+# small wake-up in front of it because uvicorn waits for open connections *before* it sends the
+# lifespan shutdown event. See backend/shutdown.py for why replacing the handler broke --reload.
+
+
+_shutdown_signal_hook_installed = False
+
+
+def _uvicorn_owns_signal(handler) -> bool:
+    """True when ``handler`` is uvicorn's ``Server.handle_exit`` bound method."""
+    owner = getattr(handler, "__self__", None)
+    return (
+        getattr(handler, "__name__", "") == "handle_exit"
+        and type(owner).__module__.startswith("uvicorn")
+    )
+
+
+def _install_shutdown_signal_hook() -> None:
+    """Wake open SSE streams on the first SIGINT/SIGTERM, then let uvicorn handle it.
+
+    uvicorn's ``Server.shutdown`` waits for open connections *before* it sends the ASGI
+    lifespan shutdown, so a stream parked on its queue kept the first Ctrl-C waiting. A second
+    Ctrl-C set ``force_exit``, which cancelled the stream: uvicorn logged
+    ``Exception in ASGI application ... CancelledError`` and ``capture_signals`` re-raised the
+    signal as a KeyboardInterrupt.
+
+    The hook only records the signal (``note_shutdown_signal``) and then delegates to uvicorn's
+    handler, so uvicorn still owns the shutdown decision and every exit path (``--reload``
+    child, ``--workers``, standalone) is unchanged. Only installed when uvicorn's handler is the
+    active one, so tests and other servers are untouched.
+    """
+    global _shutdown_signal_hook_installed
+    if _shutdown_signal_hook_installed:
+        return
+    try:
+        import signal as signal_module
+        import threading
+
+        if threading.current_thread() is not threading.main_thread():
+            return
+
+        chained = {}
+        for sig in (signal_module.SIGINT, signal_module.SIGTERM):
+            handler = signal_module.getsignal(sig)
+            if _uvicorn_owns_signal(handler):
+                chained[sig] = handler
+        if not chained:
+            return
+
+        def _on_shutdown_signal(signum, frame):
+            from backend.shutdown import note_shutdown_signal
+
+            note_shutdown_signal()
+            chained[signum](signum, frame)
+
+        for sig in chained:
+            signal_module.signal(sig, _on_shutdown_signal)
+        _shutdown_signal_hook_installed = True
+        logger.debug("Shutdown signal hook installed ahead of uvicorn's handler.")
+    except (ValueError, OSError) as exc:
+        logger.debug(f"Shutdown signal hook not installed: {exc}")
 
 
 @asynccontextmanager
@@ -283,12 +358,13 @@ async def _lifespan(application):
     database, and the recovery step re-queues work only after the task engine is usable.
     """
     _bootstrap_runtime()
+    _install_shutdown_signal_hook()
     _startup_operation_log_maintenance()
     _recover_queued_linkedin_scans()
     try:
         yield
     finally:
-        _graceful_shutdown_drain()
+        await _graceful_shutdown_drain()
 
 
 app = FastAPI(
@@ -359,14 +435,27 @@ def _recover_queued_linkedin_scans():
         logger.debug(f"Startup LinkedIn queue recovery skipped: {e}")
 
 
-def _graceful_shutdown_drain():
+async def _graceful_shutdown_drain():
     """Drain background work on server shutdown (SIGTERM/SIGINT/reload).
 
     The ASGI server drives this on its own graceful-exit path, so it fires identically
     for `--reload` children, `--workers`, and standalone runs. Doing the drain here
     (rather than inside a signal handler) keeps the event loop intact and lets the
     server/reloader parent survive and restart us.
+
+    Open SSE streams are woken first. This is the second line of defence: the signal hook
+    (``_install_shutdown_signal_hook``) already wakes them before uvicorn starts waiting, but
+    any stream that survived that window still needs the sentinel before the (bounded,
+    blocking) drain holds the loop. The brief yield lets each response complete normally.
     """
+    try:
+        from backend.task_engine import task_engine
+
+        task_engine.close_subscribers()
+        await asyncio.sleep(0.15)
+    except Exception as e:
+        logger.warning(f"Graceful shutdown: closing SSE streams failed: {e}")
+
     try:
         from backend.shutdown import run_shutdown
 
@@ -781,6 +870,11 @@ class JobOut(BaseModel):
     score_resume_state: str = "current"
     score_resume_filename: Optional[str] = None
     score_resume_created_at: Optional[datetime.datetime] = None
+    # Provenance of the stored score: where the JD came from and whether the inputs it was
+    # computed from still match the row (JD text + resume version + scoring engine).
+    description_source: Optional[str] = None
+    score_input_hash: Optional[str] = None
+    score_input_stale: bool = False
     applied_at: Optional[datetime.datetime] = None
     interview_scheduled_at: Optional[datetime.datetime] = None
     rejected_at: Optional[datetime.datetime] = None
@@ -803,6 +897,31 @@ class ApplicationEventOut(BaseModel):
     timestamp: datetime.datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WorkflowStageOut(BaseModel):
+    name: str
+    state: str  # current | done | upcoming
+    reached_at: Optional[datetime.datetime] = None
+
+
+class WorkflowTransitionOut(BaseModel):
+    id: Optional[int] = None
+    timestamp: Optional[datetime.datetime] = None
+    from_status: Optional[str] = Field(default=None, alias="from")
+    to_status: str = Field(alias="to")
+    event_type: Optional[str] = None
+    source: str
+    description: str
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class JobWorkflowOut(BaseModel):
+    current_status: str
+    is_terminal: bool
+    stages: List[WorkflowStageOut]
+    transitions: List[WorkflowTransitionOut]
 
 
 class ResumeOut(BaseModel):
@@ -915,6 +1034,30 @@ class MatchAnalyzeRequest(BaseModel):
     job_description: Optional[str] = Field(default="", max_length=20000)
     location: Optional[str] = Field(default="", max_length=255)
     resume_text: Optional[str] = Field(default=None, max_length=60000)
+    # Portal linkage: the extension resolves a tracked job first, then asks for the score to be
+    # written back to that row. Absent/False keeps the endpoint stateless for other callers.
+    job_id: Optional[int] = None
+    url: Optional[str] = Field(default="", max_length=512)
+    requisition_id: Optional[str] = Field(default="", max_length=64)
+    persist: bool = False
+
+
+class JobResolveRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=500)
+    company: Optional[str] = Field(default="", max_length=255)
+    url: Optional[str] = Field(default="", max_length=512)
+    requisition_id: Optional[str] = Field(default="", max_length=64)
+    location: Optional[str] = Field(default="", max_length=255)
+    description: Optional[str] = Field(default="", max_length=20000)
+    # Analysis links to an existing row only; the explicit "shortlist" action passes create=True.
+    create: bool = False
+
+
+class JobResolveResponse(BaseModel):
+    job_id: int
+    created: bool
+    matched_by: str
+    updated_fields: List[str] = Field(default_factory=list)
 
 
 class MatchAnalyzeResponse(BaseModel):
@@ -1032,6 +1175,10 @@ from backend import gmail_client
 class GmailCredentialsIn(BaseModel):
     client_id: Optional[str] = None
     client_secret: Optional[str] = None
+    # Discovery sources, not credentials: Gmail labels and extra sender domains. Saved from the
+    # same panel so a fresh install never needs environment variables.
+    status_labels: Optional[str] = None
+    extra_senders: Optional[str] = None
 
 
 class GmailSyncResponse(BaseModel):
@@ -1066,9 +1213,18 @@ def gmail_save_credentials(payload: GmailCredentialsIn):
                 "Google Cloud → Credentials (it starts with 'GOCSPX-')."
             ),
         )
+    def _clean_list(value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return ", ".join(dict.fromkeys(
+            part.strip() for part in value.split(",") if part.strip()
+        ))
+
     save_gmail_settings(
         client_id=client_id or None,
         client_secret=client_secret or None,
+        status_labels=_clean_list(payload.status_labels),
+        extra_senders=_clean_list(payload.extra_senders),
     )
     return gmail_client.get_status()
 
@@ -1183,13 +1339,20 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
     opportunities = 0
     error: Optional[str] = None
 
+    run_state: Dict[str, Any] = {}
+    busy = False
+
     _step(1, "Fetching mail")
     try:
-        events = gmail_client.run_gmail_sync(db, stats=stats)
+        events = gmail_client.run_gmail_sync(db, stats=stats, state_out=run_state)
         _step(2, "Classifying applications")
         updates = _apply_email_events_to_db(db, events)
         _step(3, "Recording opportunities")
         opportunities = _ingest_email_opportunities_to_db(db, events)
+    except gmail_client.GmailSyncBusy as exc:
+        busy = True
+        db.rollback()
+        logger.info(f"Gmail sync skipped: {exc}")
     except Exception as exc:  # noqa: BLE001 - the failure is the record we must keep
         error = str(exc)
         logger.error(f"Gmail sync failed: {exc}")
@@ -1197,7 +1360,12 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
         db.rollback()
 
     messages_matched = int(stats.get("messages_matched") or 0)
-    if error:
+    if busy:
+        channel_status.record(
+            outcomes, "gmail", channel_status.OK,
+            "a Gmail sync was already running; this trigger was skipped",
+        )
+    elif error:
         channel_status.record(outcomes, "gmail", channel_status.ERROR, error)
     elif not events:
         # A quiet mailbox is a valid zero. Only matched-but-unclassified mail is a
@@ -1227,6 +1395,8 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
         f"Gmail sync: {messages_matched} messages matched, {len(events)} events, "
         f"{updates} status updates, {opportunities} opportunities added."
     )
+    if busy:
+        summary = "Gmail sync skipped — a sync was already running."
     note = channel_status.describe(outcomes)
     if note:
         summary = f"{summary} Degraded — {note}"
@@ -1241,6 +1411,8 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
                     "status_messages": int(stats.get("status_messages_matched") or 0),
                     "alert_messages": int(stats.get("alert_messages_matched") or 0),
                     "emails_new": int(stats.get("new_processed") or 0),
+                    "unattributed_mails": int(stats.get("unattributed") or 0),
+                    "gmail_backfill": stats.get("backfill_passes") or {},
                     "events": len(events),
                     "status_updates": updates,
                     "opportunities_added": opportunities,
@@ -1254,6 +1426,10 @@ def _execute_gmail_sync(db: Session, progress_cb: Optional[Callable] = None) -> 
         )
     )
     db.commit()
+    # The cursor moves only after the run's rows are durable. A rollback above leaves the
+    # previous window in place so the same messages are re-read instead of being skipped.
+    if not error and run_state:
+        gmail_client.save_sync_state(run_state)
     _step(4, "Done")
     return {
         "status": status,
@@ -1617,6 +1793,7 @@ def delete_company(company_id: int, db: Session = Depends(get_db)):
 @app.get("/api/jobs", response_model=List[JobOut])
 def list_jobs(
     status_filter: Optional[str] = Query(None, alias="status"),
+    statuses: Optional[str] = Query(None, description="Comma-separated status list; takes precedence over status"),
     in_progress_only: bool = Query(False),
     company_id: Optional[int] = None,
     min_score: Optional[float] = None,
@@ -1630,7 +1807,7 @@ def list_jobs(
     db: Session = Depends(get_db),
 ):
     """
-    Lists tracked jobs with optional filters for status, in-progress state, company, score, title, location, work mode,
+    Lists tracked jobs with optional filters for status (single or comma-separated list), in-progress state, company, score, title, location, work mode,
     source type (LinkedIn / Direct / Email), a specific sync batch, or "new from sync" review items.
 
     Bounded by ``limit``: the ORDER BY is on the indexed ``created_at`` now, but an unbounded
@@ -1638,7 +1815,10 @@ def list_jobs(
     """
     query = db.query(Job)
 
-    if in_progress_only:
+    wanted_statuses = [s.strip() for s in (statuses or "").split(",") if s.strip()]
+    if wanted_statuses:
+        query = query.filter(Job.status.in_(wanted_statuses))
+    elif in_progress_only:
         query = query.filter(
             Job.status.in_(
                 [
@@ -1714,6 +1894,192 @@ def list_jobs(
         j_out.company_name = j.company.name if j.company else None
         results.append(_apply_score_provenance(j_out, j, prov_ctx))
     return results
+
+
+@app.get("/api/jobs/counts")
+def count_jobs_by_status(db: Session = Depends(get_db)):
+    """Counts per status for the tracker summary.
+
+    Deliberately unfiltered: the tracker needs every stage's total even when only a subset of
+    columns is fetched. One GROUP BY keeps it cheap next to the filtered row query.
+    """
+    from sqlalchemy import func
+
+    rows = db.query(Job.status, func.count(Job.id)).group_by(Job.status).all()
+    counts = {(status or "To Apply"): count for status, count in rows}
+    return {"counts": counts, "total": sum(counts.values())}
+
+
+def _merge_job_from_portal(
+    job: Job,
+    *,
+    url: str = "",
+    requisition_id: str = "",
+    location: str = "",
+    description: str = "",
+) -> List[str]:
+    """Fill a tracked row from the live posting without overwriting better portal data."""
+    updated: List[str] = []
+    url = (url or "").strip()
+    requisition_id = (requisition_id or "").strip()
+    location = (location or "").strip()
+    description = (description or "").strip()
+
+    if url and not (job.url or "").strip():
+        job.url = url
+        updated.append("url")
+    if requisition_id and not (job.requisition_id or "").strip():
+        job.requisition_id = requisition_id
+        job.requisition_source = "generic"
+        updated.append("requisition_id")
+    if location and (
+        not (job.location or "").strip() or job.location == "Remote / Various"
+    ):
+        job.location = location
+        updated.append("location")
+    if looks_like_real_jd(description):
+        if job.description_source != "portal" or len(description) > len(job.description or ""):
+            job.description = description
+            updated.append("description")
+        job.description_source = "portal"
+    elif not job.description_source:
+        job.description_source = (
+            "email_snippet" if job.source == "Gmail Application" else "unknown"
+        )
+        updated.append("description_source")
+    return updated
+
+
+def _resolve_job_row(
+    db: Session,
+    *,
+    title: str,
+    company: str = "",
+    url: str = "",
+    requisition_id: str = "",
+    location: str = "",
+    description: str = "",
+    create: bool = False,
+):
+    """Find the tracked row for a live posting, strongest key first.
+
+    Returns ``(job, created, matched_by)``. ``create=False`` never mints a row for a posting the
+    operator has not acted on yet.
+    """
+    title = (title or "").strip()[:255]
+    company = (company or "").strip()
+    url = (url or "").strip()
+    requisition_id = (requisition_id or "").strip()
+
+    if not title:
+        return None, False, "no_title"
+
+    if url:
+        job = db.query(Job).filter(Job.url == url).first()
+        if job:
+            return job, False, "url"
+
+    comp = None
+    if company:
+        comp = db.query(Company).filter(Company.name.ilike(company)).first()
+        if comp is None:
+            candidates = db.query(Company).filter(Company.name.ilike(f"%{company}%")).all()
+            matched = [c for c in candidates if _company_names_match(c.name, company)]
+            if len(matched) == 1:
+                comp = matched[0]
+
+    if requisition_id:
+        query = db.query(Job).filter(Job.requisition_id == requisition_id)
+        if comp is not None:
+            query = query.filter(Job.company_id == comp.id)
+        by_req = [j for j in query.all() if j.status != "Not Interested"]
+        if len(by_req) == 1:
+            return by_req[0], False, "requisition"
+        if len(by_req) > 1:
+            return None, False, "ambiguous_requisition"
+
+    if comp is not None:
+        wanted = _title_tokens(title)
+        if wanted:
+            siblings = (
+                db.query(Job)
+                .filter(Job.company_id == comp.id, Job.status != "Not Interested")
+                .all()
+            )
+            exact = [j for j in siblings if _title_tokens(j.title) == wanted]
+            if exact:
+                exact.sort(key=lambda j: (0 if _is_live_application(j) else 1, -j.id))
+                return exact[0], False, "title"
+
+    if not create:
+        return None, False, "none"
+
+    if not company or _company_looks_like_a_sentence(company):
+        return None, False, "no_company"
+    resolved = resolve_company_name(company, known_company_names(db)) or company
+    comp, _company_created = find_or_create_company(db, resolved)
+    if comp is None:
+        return None, False, "blocked_company"
+
+    job = Job(
+        company_id=comp.id,
+        title=title,
+        description=description or "",
+        url=url or None,
+        location=location or "Remote / Various",
+        source="Browser Extension",
+        source_type="Direct",
+        status="To Apply",
+        requisition_id=requisition_id or None,
+        requisition_source="generic" if requisition_id else None,
+        description_source="portal" if looks_like_real_jd(description) else "unknown",
+        match_score=0,
+        match_scored=False,
+    )
+    db.add(job)
+    db.flush()
+    return job, True, "created"
+
+
+@app.post("/api/jobs/resolve", response_model=JobResolveResponse)
+def resolve_job_from_portal(
+    payload: JobResolveRequest, db: Session = Depends(get_db)
+):
+    """Link a live posting (browser extension) to its tracked job row.
+
+    Matching order: URL, employer requisition id, then company + normalized title. With
+    ``create=True`` an unmatched posting becomes a new row; analysis only links, never creates.
+    """
+    job, created, matched_by = _resolve_job_row(
+        db,
+        title=payload.title,
+        company=payload.company or "",
+        url=payload.url or "",
+        requisition_id=payload.requisition_id or "",
+        location=payload.location or "",
+        description=payload.description or "",
+        create=payload.create,
+    )
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No tracked job matched this posting.",
+        )
+    updated = _merge_job_from_portal(
+        job,
+        url=payload.url or "",
+        requisition_id=payload.requisition_id or "",
+        location=payload.location or "",
+        description=payload.description or "",
+    )
+    db.commit()
+    db.refresh(job)
+    return JobResolveResponse(
+        job_id=job.id,
+        created=created,
+        matched_by=matched_by,
+        updated_fields=updated,
+    )
 
 
 # -------------------------------------------------------------
@@ -2143,6 +2509,11 @@ def update_job_status(
             reason=f"User marked as {payload.status}",
             company_name=job.company.name if job.company else None,
         )
+    elif old_status in ("Not Interested", "Ignored"):
+        # Reconsidered: retire the rule that would otherwise keep hiding this role.
+        retire_dismissed_job_pattern(
+            db, job.title, job.company.name if job.company else None
+        )
 
     # Add timeline event
     desc = f"Status updated from '{old_status}' to '{payload.status}'"
@@ -2184,6 +2555,21 @@ def get_job_events(job_id: int, db: Session = Depends(get_db)):
         .order_by(ApplicationEvent.timestamp.desc())
         .all()
     )
+
+
+@app.get("/api/jobs/{job_id}/workflow", response_model=JobWorkflowOut)
+def get_job_workflow(job_id: int, db: Session = Depends(get_db)):
+    """Stage-by-stage pipeline view derived from the job's recorded events."""
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    events = (
+        db.query(ApplicationEvent)
+        .filter(ApplicationEvent.job_id == job_id)
+        .order_by(ApplicationEvent.timestamp.asc())
+        .all()
+    )
+    return build_workflow(job, events)
 
 
 @app.post(
@@ -2540,6 +2926,7 @@ class UserPreferenceIn(BaseModel):
     excluded_companies: Optional[str] = None
     skip_topics: Optional[str] = None
     extra_skills: Optional[List[str]] = None
+    ui: Optional[Dict[str, Any]] = None
 
 
 class UserPreferenceOut(BaseModel):
@@ -2560,7 +2947,36 @@ class UserPreferenceOut(BaseModel):
     excluded_companies: str = ""
     skip_topics: str = ""
     extra_skills: List[str] = []
+    ui: Dict[str, Any] = {}
     pending_email_applications: int = 0
+
+
+UI_STATE_LIST_KEYS = ("tracker_columns", "tracker_statuses")
+UI_STATE_MAX_ITEMS = 50
+UI_STATE_MAX_ITEM_LEN = 80
+
+
+def _normalize_ui_state(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Keeps only known UI state keys as deduped, length-capped string lists.
+
+    The client owns the allowed values (tracker column keys / stage names), so the server
+    only guards shape and size rather than duplicating that vocabulary.
+    """
+    clean: Dict[str, Any] = {}
+    for key in UI_STATE_LIST_KEYS:
+        values = raw.get(key)
+        if not isinstance(values, list):
+            continue
+        items: List[str] = []
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            token = value.strip()
+            if token and len(token) <= UI_STATE_MAX_ITEM_LEN and token not in items:
+                items.append(token)
+        clean[key] = items[:UI_STATE_MAX_ITEMS]
+    return clean
 
 
 def normalize_target_cities(raw: Optional[str]) -> str:
@@ -2603,12 +3019,24 @@ def get_preferences(db: Session = Depends(get_db)):
         else DEFAULT_EXCLUDED_COMPANIES,
         skip_topics=pref.skip_topics or "",
         extra_skills=get_extra_skills(pref),
+        ui=get_ui_state(db),
         pending_email_applications=(
             db.query(PendingEmailApplication)
             .filter(PendingEmailApplication.state == "pending")
             .count()
         ),
     )
+
+
+@app.get("/api/preferences/skip-suggestions")
+def get_skip_topic_suggestions(db: Session = Depends(get_db)):
+    """Advisory skip topics derived from repeated dismissals; nothing is applied here."""
+    suggestions = suggest_skip_topics(db)
+    return {
+        "suggestions": suggestions,
+        "dismissed_count": db.query(DismissedJobPattern).count(),
+        "min_count": 2,
+    }
 
 
 @app.put("/api/preferences", response_model=UserPreferenceOut)
@@ -2684,6 +3112,11 @@ def update_preferences(payload: UserPreferenceIn, db: Session = Depends(get_db))
         pref.skip_topics = ", ".join(dict.fromkeys(tokens))
     if payload.extra_skills is not None:
         pref.extra_skills_json = json.dumps(_normalize_extra_skills(payload.extra_skills))
+    if payload.ui is not None:
+        # Merge over the stored state so a partial update (e.g. only tracker_columns) keeps the rest.
+        current_ui = get_ui_state(db)
+        current_ui.update(_normalize_ui_state(payload.ui))
+        pref.ui_json = json.dumps(current_ui)
     db.commit()
     db.refresh(pref)
     return get_preferences(db=db)
@@ -3336,6 +3769,10 @@ def bulk_update_job_status(payload: BulkStatusRequest, db: Session = Depends(get
                 reason=f"Bulk marked as {payload.status}",
                 company_name=job.company.name if job.company else None,
             )
+        else:
+            retire_dismissed_job_pattern(
+                db, job.title, job.company.name if job.company else None
+            )
         updated.append(job.id)
 
     db.commit()
@@ -3721,6 +4158,56 @@ def career_copilot_chat(req: ChatAssistantRequest, db: Session = Depends(get_db)
         )
 
 
+def _persist_analysis_on_job(
+    db: Session,
+    job: Job,
+    payload: "MatchAnalyzeRequest",
+    description: str,
+    active_resume,
+    *,
+    score: float,
+    band: str,
+    recommendation: str,
+    strengths: List[str],
+    gaps: List[str],
+    partials: List[str],
+    method: str,
+    feedback: str,
+) -> None:
+    """Write a portal analysis back onto its tracked row, with input provenance.
+
+    Only a real job description is persisted: scoring an application-email body and storing it as
+    the row's score is exactly the mismatch this pass removes.
+    """
+    if not payload.persist or not looks_like_real_jd(description):
+        return
+    _merge_job_from_portal(
+        job,
+        url=payload.url or "",
+        requisition_id=payload.requisition_id or "",
+        location=payload.location or "",
+        description=description,
+    )
+    fingerprint = getattr(active_resume, "fingerprint", None) if active_resume else None
+    job.match_score = score
+    job.match_scored = True
+    job.score_method = method or SCORING_VERSION
+    job.match_scored_at = datetime.datetime.now(datetime.timezone.utc)
+    job.match_band = band
+    job.apply_recommendation = recommendation
+    job.match_strengths_json = json.dumps(strengths or [])
+    job.match_gaps_json = json.dumps(gaps or [])
+    job.match_partials_json = json.dumps(partials or [])
+    if active_resume is not None:
+        job.scored_resume_id = active_resume.id
+    if fingerprint:
+        job.scored_resume_fingerprint = fingerprint
+    job.score_input_hash = score_input_hash(description, fingerprint or "")
+    if feedback:
+        job.match_analysis = feedback
+    db.commit()
+
+
 @app.post("/api/match/analyze", response_model=MatchAnalyzeResponse)
 def analyze_job_match_endpoint(
     payload: MatchAnalyzeRequest, db: Session = Depends(get_db)
@@ -3782,12 +4269,31 @@ def analyze_job_match_endpoint(
             error="Job description is too short to score reliably. Open the full posting and retry.",
         )
 
-    evidence = []
+    evidence: List[str] = []
     if active_resume:
         try:
-            evidence = top_evidence(db, active_resume.id, description, k=4)  # pyright: ignore[reportArgumentType]
+            # Roles/projects only: the flat skills block reads as evidence for any requirement.
+            chunks = top_evidence(
+                db, active_resume.id, description, k=4, sections=("role", "project")
+            )  # pyright: ignore[reportArgumentType]
+            evidence = [item["text"] for item in chunks]
         except Exception as ev_err:
             logger.debug(f"Resume evidence retrieval skipped: {ev_err}")
+
+    linked_job = None
+    if payload.job_id:
+        linked_job = db.query(Job).filter(Job.id == payload.job_id).first()
+    elif payload.persist:
+        linked_job, _created, _matched = _resolve_job_row(
+            db,
+            title=payload.job_title,
+            company=payload.company or "",
+            url=payload.url or "",
+            requisition_id=payload.requisition_id or "",
+            location=payload.location or "",
+            description=description,
+            create=False,
+        )
 
     try:
         det_match_details = _deterministic_match(
@@ -3804,7 +4310,7 @@ def analyze_job_match_endpoint(
         logger.warning(f"Deterministic match errored ({det_err}); using LLM analysis.")
         det_match_details = None
     if det_match_details:
-        return MatchAnalyzeResponse(
+        response = MatchAnalyzeResponse(
             match_score=det_match_details["score"],
             band=det_match_details["band"],
             apply_recommendation=det_match_details["recommendation"],
@@ -3826,6 +4332,26 @@ def analyze_job_match_endpoint(
             match_method=det_match_details["method"],
             score_method=det_match_details["score_method"],
         )
+        if linked_job is not None:
+            response.job_id = linked_job.id
+            _persist_analysis_on_job(
+                db,
+                linked_job,
+                payload,
+                description,
+                active_resume,
+                score=det_match_details["score"],
+                band=det_match_details["band"],
+                recommendation=det_match_details["recommendation"],
+                strengths=det_match_details["strengths"],
+                gaps=det_match_details["gaps"],
+                partials=det_match_details["partials"],
+                method=det_match_details["score_method"]
+                or det_match_details["method"]
+                or SCORING_VERSION,
+                feedback=det_match_details["feedback"],
+            )
+        return response
     logger.debug(
         "Deterministic classifier did not produce a match; falling back to LLM analysis."
     )
@@ -3868,7 +4394,7 @@ def analyze_job_match_endpoint(
         db, payload.job_title, payload.location, description
     )
 
-    return MatchAnalyzeResponse(
+    response = MatchAnalyzeResponse(
         match_score=match.score,
         strengths=strengths,
         gaps=gaps,
@@ -3886,6 +4412,24 @@ def analyze_job_match_endpoint(
         unverified=match.unverified,
         score_method=match.method,
     )
+    if linked_job is not None:
+        response.job_id = linked_job.id
+        _persist_analysis_on_job(
+            db,
+            linked_job,
+            payload,
+            description,
+            active_resume,
+            score=match.score,
+            band=match.band,
+            recommendation=match.apply_recommendation,
+            strengths=strengths,
+            gaps=gaps,
+            partials=partials,
+            method=match.method,
+            feedback=assessment.summary or "",
+        )
+    return response
 
 
 @app.post("/api/match/{job_id}/detailed-analysis")
@@ -4056,7 +4600,10 @@ def _title_tokens(title: str) -> set:
     return {
         _TITLE_TOKEN_SYNONYMS.get(t, t)
         for t in re.split(r"[^a-z0-9+#]+", (title or "").lower())
-        if t and t not in _TITLE_NOISE_TOKENS
+        if t
+        and t not in _TITLE_NOISE_TOKENS
+        # Requisition numbers embedded in a title ("(200061049)") are not title words.
+        and not (t.isdigit() and len(t) >= 5)
     }
 
 
@@ -4065,7 +4612,7 @@ _TITLE_NOISE_TOKENS = {"the", "and", "for", "with", "role", "position", "opening
 
 # Attribution keys strong enough to *create* an application from a scheduling mail. A title
 # guess must never do that (2026-11-16: someone else's invite turned a Shortlisted row Applied).
-_STRONG_MATCH_SOURCES = ("requisition", "thread", "exact_title", "auto_created")
+_STRONG_MATCH_SOURCES = ("requisition", "thread", "exact_title", "auto_created", "manual_attach")
 
 # A role made only of these says nothing about WHICH application the mail is about. A generic
 # "Software Engineer" is a subset of every sibling engineering title, so it used to win the
@@ -4149,6 +4696,49 @@ def _company_names_match(candidate: str, wanted: str) -> bool:
         return True
     shorter, longer = sorted((a, b), key=len)
     return re.search(rf"(?<![a-z0-9]){re.escape(shorter)}(?![a-z0-9])", longer) is not None
+
+
+def _company_key(value: str) -> str:
+    """Case/punctuation-insensitive company key ("Bell-integration" == "Bell Integration")."""
+    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+
+def _resolve_company_for_event(db, comp_name: str, ev) -> str:
+    """Maps an extracted employer/agency label onto a tracked company name.
+
+    The sender-domain label is often not the tracked brand: a rebranded employer mails from its
+    old domain, and a hyphenated brand arrives as "Bell-integration". Resolve by exact name, then
+    by punctuation-insensitive name, then by a tracked brand named in the subject/body (longest
+    match wins) so the mail lands on the existing company instead of being dropped.
+    """
+    wanted = (comp_name or "").strip()
+    if not wanted:
+        return wanted
+    exact = db.query(Company).filter(Company.name.ilike(wanted)).first()
+    if exact:
+        return exact.name
+    key = _company_key(wanted)
+    companies = db.query(Company).all()
+    for company in companies:
+        if _company_key(company.name) == key:
+            return company.name
+    haystack = f"{ev.get('subject', '')} {ev.get('snippet', '')}"
+    # The extracted name is already the employer when the mail itself names it; the fallback is
+    # only for labels that came from the sender domain (a rebrand) and never appear in the text.
+    if re.search(rf"\b{re.escape(wanted)}\b", haystack, re.I):
+        return wanted
+    best = ""
+    for company in companies:
+        name = (company.name or "").strip()
+        # A role word is not a brand: a tracked row literally named "Backend" must not capture
+        # "… - Principal Software Engineer - Backend (8-13 yrs)".
+        if len(name) < 4 or looks_like_role(name) or _company_key(name) in _GENERIC_ROLE_TOKENS:
+            continue
+        if not re.search(rf"\b{re.escape(name)}\b", haystack, re.I):
+            continue
+        if len(name) > len(best):
+            best = name
+    return best or wanted
 
 
 def _match_job_for_email_event(
@@ -4342,13 +4932,28 @@ def _ensure_tracked_job_for_email_event(db, ev):
     if comp is None:
         # The employer is on the blocklist; never re-create it through mail either.
         return None
-    exists = (
-        db.query(Job).filter(Job.company_id == comp.id, Job.title.ilike(role)).all()
+    requisition_id, _req_source = extract_requisition_id(
+        ev.get("subject") or "", ev.get("snippet") or ""
     )
+    wanted_tokens = _title_tokens(role)
+    siblings = (
+        db.query(Job)
+        .filter(Job.company_id == comp.id, Job.status.notin_(("Rejected", "Not Interested")))
+        .all()
+    )
+    # Cross-source duplicates: the same application reaches the tracker from a job board and a
+    # TA/HR reply with different word order or punctuation. Compare normalised title tokens, not
+    # the literal string, so the reply attaches to the existing row.
+    exists = [j for j in siblings if wanted_tokens and _title_tokens(j.title) == wanted_tokens]
+    if not exists:
+        exists = [j for j in siblings if (j.title or "").strip().lower() == role.strip().lower()]
     if exists:
         # The same title can exist twice (a discovery row and the real application): attach to the
         # application the operator has actually recorded, not the oldest row.
         exists.sort(key=lambda j: (0 if _is_live_application(j) else 1, -j.id))
+        if requisition_id and not (exists[0].requisition_id or "").strip():
+            exists[0].requisition_id = requisition_id
+            exists[0].requisition_source = _req_source or None
         return exists[0]
     job = Job(
         company_id=comp.id,
@@ -4360,6 +4965,9 @@ def _ensure_tracked_job_for_email_event(db, ev):
         source="Gmail Application",
         source_type="Email",
         status="To Apply",
+        requisition_id=requisition_id or None,
+        requisition_source=_req_source or None,
+        description_source="email_snippet",
         match_score=0,
         match_scored=False,
         match_analysis=f"Tracked from Gmail: '{ev.get('subject', '')}'.",
@@ -4379,11 +4987,17 @@ def _email_has_application_cue(ev) -> bool:
     text = f"{ev.get('subject', '')} {ev.get('snippet', '')}".lower()
     cues = (
         "your application", "application received", "you applied", "your job application",
-        "application confirmation", "thank you for applying", "thanks for applying",
+        "application confirmation", "application successful", "application confirmed",
+        "thank you for applying", "thanks for applying",
         "applying", "applied for", "interview", "interview confirmation", "phone screen",
         "recruiter screen", "assessment", "offer", "offer letter", "next steps",
         "not moving forward", "regret", "was viewed", "screening", "scheduling",
         "availability", "code challenge", "technical screen",
+        # Scheduling mail often never says "application": it asks to confirm a screen or pick
+        # a slot. Without these it was classified as an interview and then silently dropped
+        # by this gate after being marked processed (2026-11-30).
+        "screen with", "confirm your screen", "your screen", "time slot",
+        "pick a time", "select a time", "schedule a time", "set up time",
     )
     return any(cue in text for cue in cues)
 
@@ -4397,6 +5011,9 @@ _EMAIL_POSTING_CLOSURE_CUES = (
     "no longer accepting applications", "posting is no longer available",
     "position is no longer available", "job has been closed", "application closed",
     "posting has closed", "has been filled and is no longer",
+    # A job board's "the posting was unpublished" notice: the application is closed, and the
+    # subject is often the only place the cue survives snippet truncation.
+    "unpublished job notification", "closed via other channel", "removed the job posting",
 )
 
 # Invitation-to-schedule wording. A confirmed "your interview is on <date>" mail is not here:
@@ -4468,6 +5085,18 @@ def _email_is_suppressed(db, ev) -> bool:
     )
 
 
+def _find_staged_card(db, company: str, role: str):
+    """The already-staged card for this pair, whatever its state."""
+    return (
+        db.query(PendingEmailApplication)
+        .filter(
+            PendingEmailApplication.company.ilike(company),
+            PendingEmailApplication.role.ilike(role),
+        )
+        .first()
+    )
+
+
 def _stage_email_application(db, ev) -> bool:
     """Stages a non-auto-create application email into the anti-fatigue review queue.
 
@@ -4479,7 +5108,9 @@ def _stage_email_application(db, ev) -> bool:
     no application-reference cue (cold outreach, "unable to reach you") queues nothing.
     """
     comp = (ev.get("company") or "").strip()
-    role = (ev.get("role") or "").strip() or "Software Engineer"
+    # "Open Role" is honest about a mail that names no title; "Software Engineer" invented one
+    # and made every role-less mail at one employer collide on the same (company, role) key.
+    role = (ev.get("role") or "").strip() or "Open Role"
     if not comp:
         return False
     domain = (ev.get("domain") or "").strip()
@@ -4490,43 +5121,67 @@ def _stage_email_application(db, ev) -> bool:
     if _email_is_suppressed(db, ev):
         return False
     now_utc = datetime.datetime.now(datetime.timezone.utc)
-    pending = (
-        db.query(PendingEmailApplication)
-        .filter(
-            PendingEmailApplication.company.ilike(comp),
-            PendingEmailApplication.role.ilike(role),
-            PendingEmailApplication.state == "pending",
-        )
-        .first()
-    )
-    if pending:
-        pending.last_seen = now_utc
-        pending.email_count = (pending.email_count or 0) + 1
-        if ev.get("message_id"):
-            pending.message_id = ev["message_id"]
-        if ev.get("thread_id"):
-            pending.thread_id = ev["thread_id"]
-        if ev.get("event_type"):
-            pending.event_type = ev["event_type"]
+
+    def _bump(row) -> bool:
+        row.last_seen = now_utc
+        row.email_count = (row.email_count or 0) + 1
+        for key in ("message_id", "thread_id", "event_type"):
+            if ev.get(key):
+                setattr(row, key, ev[key])
         if ev.get("snippet"):
-            pending.snippet = (ev["snippet"] or "")[:SNIPPET_CHARS]
+            row.snippet = (ev["snippet"] or "")[:SNIPPET_CHARS]
         return True
-    db.add(
-        PendingEmailApplication(
-            company=comp,
-            domain=(ev.get("domain") or "").strip(),
-            role=role,
-            event_type=ev.get("event_type") or "application_received",
-            confidence=float(ev.get("confidence", 0.0) or 0.0),
-            first_seen=now_utc,
-            last_seen=now_utc,
-            email_count=1,
-            state="pending",
-            snippet=(ev.get("snippet") or "")[:SNIPPET_CHARS],
-            message_id=ev.get("message_id") or None,
-            thread_id=ev.get("thread_id") or None,
+
+    def _same_pair(row) -> bool:
+        return (
+            (row.company or "").strip().lower() == comp.lower()
+            and (row.role or "").strip().lower() == role.lower()
         )
-    )
+
+    # The session runs with autoflush off, so a row staged earlier in this same run is not
+    # query-visible. Without this check two mails for one pair in one pass both insert and the
+    # UNIQUE key aborts the whole run at commit (seen live 2026-11-26).
+    for staged in db.new:
+        if isinstance(staged, PendingEmailApplication) and _same_pair(staged):
+            return _bump(staged)
+
+    # The unique key is (company, role) whatever the state, so an already-triaged row must be
+    # looked up too: filtering on state="pending" meant a second mail for an accepted/ignored
+    # pair hit the same constraint.
+    pending = _find_staged_card(db, comp, role)
+    if pending and pending.state != "pending":
+        # Already accepted (tracked) or ignored by the operator: never re-queue the same pair.
+        return False
+    if pending:
+        return _bump(pending)
+    try:
+        # A savepoint keeps the run alive if another session staged the same (company, role)
+        # between our lookup and this insert — two overlapping syncs are exactly how that
+        # happened live, and the duplicate must not roll back the whole run.
+        with db.begin_nested():
+            db.add(
+                PendingEmailApplication(
+                    company=comp,
+                    domain=(ev.get("domain") or "").strip(),
+                    role=role,
+                    event_type=ev.get("event_type") or "application_received",
+                    confidence=float(ev.get("confidence", 0.0) or 0.0),
+                    first_seen=now_utc,
+                    last_seen=now_utc,
+                    email_count=1,
+                    state="pending",
+                    snippet=(ev.get("snippet") or "")[:SNIPPET_CHARS],
+                    message_id=ev.get("message_id") or None,
+                    thread_id=ev.get("thread_id") or None,
+                )
+            )
+            db.flush()
+    except IntegrityError:
+        logger.info(
+            "Review card for '%s' / '%s' was staged by another run; keeping the existing one.",
+            comp, role,
+        )
+        return False
     return True
 
 
@@ -4552,7 +5207,41 @@ _RELAY_EMPLOYER_PATTERNS = (
     ),
     # Career-portal digests relayed by an ATS ("MyGreenhouse: New Jobs at Airbnb").
     re.compile(r"new\s+jobs?\s+at\s+([^-\u2013\u2014!\n.,]{2,40})", re.I),
+    # E-signature envelopes ("Docusign - <Employer> Offer Letter - <candidate>").
+    re.compile(
+        r"^\s*(?:docusign|adobe\s*sign|hellosign|dropbox\s*sign)\s*[-\u2013\u2014]\s*"
+        r"([^-\u2013\u2014]{2,60}?)\s+(?:offer|employment|agreement|contract|document)",
+        re.I,
+    ),
 )
+
+
+_LEGAL_ENTITY_SUFFIX = re.compile(
+    r"\b(?:private\s+limited|pvt\.?\s+ltd\.?|limited|ltd\.?|llc|inc\.?|incorporated|"
+    r"corp\.?|corporation|gmbh|plc|s\.a\.|b\.v\.)\b",
+    re.I,
+)
+
+
+def _prefer_tracked_company(db, candidate: str) -> Optional[str]:
+    """Maps a legal-entity candidate ("Acme India Private Limited") onto the tracked brand.
+
+    The relay's subject names the employing entity, not necessarily the name the tracker uses,
+    so the longest tracked company contained in the candidate wins ("Acme"). Only a registered
+    legal name needs this: a plain brand from a subject pattern is already the employer, and
+    skipping the scan keeps the subject patterns from touching the database at all.
+    """
+    text = (candidate or "").strip()
+    if len(text) < 4 or not _LEGAL_ENTITY_SUFFIX.search(text):
+        return None
+    best = ""
+    for company in db.query(Company).all():
+        name = (company.name or "").strip()
+        if len(name) < 4 or _is_aggregator_company(name):
+            continue
+        if re.search(rf"\b{re.escape(name)}\b", text, re.I) and len(name) > len(best):
+            best = name
+    return best or None
 
 
 def _is_relay_sender(ev) -> bool:
@@ -4585,20 +5274,51 @@ def _clean_relay_candidate(candidate: str) -> str:
 def _employer_from_relay_email(db, ev) -> Optional[str]:
     """Best-effort recovery of the hiring company from a relay-sent email.
 
-    Order: explicit subject patterns ("Application Successful: F5 - ..."), the relay's per-employer
-    local part (`salesforce@myworkday.com`), then any tracked company name mentioned in the email.
+    Order: an employer the header extractor already typed, explicit subject patterns
+    ("Application Successful: F5 - ..."), the relay's per-employer local part
+    (`salesforce@myworkday.com`), then any tracked company name mentioned in the email.
     """
     subject = ev.get("subject") or ""
+    sender = ev.get("sender") or ""
+    # The relay's own brand ("Docusign", "Mygreenhouse") is not the employer even when it
+    # appears in the subject, so it must not satisfy the declared-employer check.
+    relay_domain = (ev.get("domain") or "").strip().lower()
+    relay_brand = relay_domain.split(".")[0] if relay_domain else ""
+    # The header extractor's typed employer is trustworthy only when the mail actually names it;
+    # a relay's own SLD ("Mygreenhouse") must not shadow the employer in the subject.
+    declared = (ev.get("company") or "").strip()
+    if (
+        declared
+        and not _is_aggregator_company(declared)
+        and declared.strip().lower() != relay_brand
+    ):
+        if re.search(rf"\b{re.escape(declared)}\b", f"{subject} {ev.get('snippet') or ''}", re.I):
+            return declared
+
     for pattern in _RELAY_EMPLOYER_PATTERNS:
         match = pattern.search(subject)
         if match:
             candidate = _clean_relay_candidate(match.group(1))
+            if candidate and looks_like_role(candidate):
+                # "<Role> - <Employer>" ordering: the captured segment names the role, so walk
+                # the remaining segments for the first that reads as an employer.
+                tail = subject[match.end():]
+                for segment in re.split(r"[-\u2013\u2014|]", tail):
+                    other = _clean_relay_candidate(segment)
+                    if (
+                        other and 2 <= len(other) <= 40
+                        and not looks_like_role(other)
+                        and not _is_aggregator_company(other)
+                    ):
+                        candidate = other
+                        break
             if candidate and len(candidate) <= 40 and not _is_aggregator_company(candidate):
-                return candidate
+                # The subject names the legal entity; land on the tracked brand when it is
+                # contained in that name ("Acme India Private Limited" -> "Acme").
+                return _prefer_tracked_company(db, candidate) or candidate
 
     from sqlalchemy import func
 
-    sender = ev.get("sender") or ""
     if "@" in sender:
         local = sender.split("@", 1)[0].split("+")[0].strip()
         if len(local) >= 4 and not _is_aggregator_company(local):
@@ -4631,7 +5351,8 @@ def _employer_from_relay_email(db, ev) -> Optional[str]:
 # Match methods strong enough to teach a job its own requisition id. A weak/ambiguous match must
 # never bind an id to a row: the next mail carrying that id would follow the same mistake.
 _STRONG_MATCH_METHODS = frozenset(
-    {"requisition", "exact_title", "title_contains", "accepted_pending", "auto_created"}
+    {"requisition", "exact_title", "title_contains", "accepted_pending", "auto_created",
+     "manual_attach"}
 )
 
 
@@ -4674,6 +5395,44 @@ def _req_source_of(ev) -> str:
     from backend.requisition import extract_requisition_id
 
     return extract_requisition_id(ev.get("subject") or "", ev.get("snippet") or "")[1]
+
+
+def _record_email_evidence_event(db, ev, job, subject: str) -> bool:
+    """Record a status mail that arrived but did not move the stage.
+
+    A screening invite that reaches an application already at Interview is still proof the
+    mail was collected; dropping it left the dossier's history incomplete. It is recorded as
+    evidence, never as a transition, and only once per (message, job): links upsert by
+    message id, so a re-processed mail must not append a second copy.
+    """
+    message_id = (ev.get("message_id") or "").strip()
+    if not message_id:
+        return False
+    existing_link = (
+        db.query(EmailApplicationLink)
+        .filter(
+            EmailApplicationLink.message_id == message_id,
+            EmailApplicationLink.job_id == job.id,
+        )
+        .first()
+    )
+    if existing_link is not None:
+        return False
+    received = (ev.get("received_at") or ev.get("date") or "").strip()
+    when = received[:10] if received else datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    source = (ev.get("sender") or ev.get("domain") or "email").strip()
+    desc = (
+        f"Mail {when} from {source}: stage stays {job.status} "
+        f"— '{subject}' (no stage change)"
+    )
+    db.add(
+        ApplicationEvent(
+            job_id=job.id,
+            event_type=f"email_{ev.get('event_type') or 'status'}",
+            description=desc,
+        )
+    )
+    return True
 
 
 def _apply_email_events_to_db(
@@ -4719,6 +5478,8 @@ def _apply_email_events_to_db(
                 )
                 continue
             comp_name = recovered
+            # Downstream (auto-create / staging) reads the event's company, not the local name.
+            ev["company"] = recovered
         if not comp_name:
             continue
         confidence = float(ev.get("confidence", 1.0) or 0.0)
@@ -4735,14 +5496,39 @@ def _apply_email_events_to_db(
         requisition_id, _req_source = extract_requisition_id(
             subj, ev.get("snippet") or ""
         )
-        matched_job, match_info = _match_job_for_email_event(
-            db,
-            comp_name,
-            role,
-            ev.get("domain", ""),
-            requisition_id=requisition_id,
-            thread_id=ev.get("thread_id", ""),
-        )
+        resolved_company = _resolve_company_for_event(db, comp_name, ev)
+        if resolved_company and resolved_company != comp_name:
+            logger.info("Gmail employer '%s' resolved to tracked company '%s'.", comp_name, resolved_company)
+            comp_name = resolved_company
+            ev["company"] = resolved_company
+        matched_job = None
+        match_info: Dict[str, Any] = {}
+        target_job_id = ev.get("target_job_id")
+        if target_job_id:
+            # The operator attached this mail to a specific application on the review card.
+            manual = db.query(Job).filter(Job.id == int(target_job_id)).first()
+            if manual is not None:
+                matched_job = manual
+                match_info = {
+                    "matched_by": "manual_attach",
+                    "ambiguous": False,
+                    "candidates": [_candidate_brief(manual)],
+                }
+        if matched_job is None:
+            matched_job, match_info = _match_job_for_email_event(
+                db,
+                comp_name,
+                role,
+                ev.get("domain", ""),
+                requisition_id=requisition_id,
+                thread_id=ev.get("thread_id", ""),
+            )
+        if matched_job and requisition_id and not (matched_job.requisition_id or "").strip():
+            # A requisition names exactly one posting; remembering it makes the next mail in
+            # this thread deterministic instead of another title-overlap guess.
+            if match_info.get("matched_by") in _STRONG_MATCH_SOURCES:
+                matched_job.requisition_id = requisition_id
+                matched_job.requisition_source = _req_source or None
         if not matched_job:
             # Ambiguous: several applications fit the email equally well, or the only fitting rows
             # are ones the operator never applied to. Guessing here flips the wrong application, so
@@ -4803,10 +5589,25 @@ def _apply_email_events_to_db(
                     comp_name,
                 )
                 continue
-            new_status = "Applied"
-            note = "a scheduling email proves an application, not an interview"
+            # Strong attribution means the mail names THIS application (requisition, thread,
+            # exact title or a row this flow created), so it may move the stage. A discovery row
+            # still gets ``applied_at``: the mail is proof the application exists.
             if not matched_job.applied_at:
                 matched_job.applied_at = now_utc
+            if matched_job.status in ("Rejected", "Withdrawn", "Not Interested"):
+                if _stage_email_application(db, ev):
+                    weak_staged += 1
+                continue
+            if ev_type == "screening":
+                new_status = "Screening"
+                note = "a screening mail for a strongly attributed application"
+            elif _email_is_interview_invite(ev):
+                new_status = "Interview Scheduling"
+                note = "an invitation to schedule, not a confirmed interview"
+            else:
+                new_status = "Interview"
+                matched_job.interview_scheduled_at = now_utc
+                note = "a confirmed interview slot for a strongly attributed application"
         elif ev_type == "rejection":
             if _email_reports_posting_closure(ev):
                 # The posting is gone, the candidate was not turned down: keep those apart so a
@@ -4874,6 +5675,11 @@ def _apply_email_events_to_db(
                     "matched_by": match_info.get("matched_by") or "email",
                 }
             )
+
+        else:
+            # The mail is evidence but the application is already at or past that stage.
+            # Recording it keeps the history honest about what was collected.
+            _record_email_evidence_event(db, ev, matched_job, subj)
 
         # Attribution is a record, not a sentence: one row per message (unique), so the same mail
         # can never be attached to two applications and a correction is an update.
@@ -5206,6 +6012,36 @@ def _expire_stale_email_pending(db) -> int:
     return len(stale)
 
 
+def _pending_candidate_jobs(db, company_name: str) -> List[Dict[str, Any]]:
+    """Non-terminal applications at the card's employer, so the operator can attach the mail."""
+    company = db.query(Company).filter(Company.name.ilike((company_name or "").strip())).first()
+    if company is None:
+        key = _company_key(company_name)
+        company = next((c for c in db.query(Company).all() if _company_key(c.name) == key), None)
+    if company is None:
+        return []
+    rows = (
+        db.query(Job)
+        .filter(Job.company_id == company.id)
+        .filter(Job.status.notin_(("Rejected", "Withdrawn", "Not Interested")))
+        .order_by(Job.id.desc())
+        .limit(8)
+        .all()
+    )
+    # A mail without a role most likely belongs to the application furthest along, so the
+    # picker leads with the interview/offer rows instead of the newest discovery posting.
+    rank = {
+        "Offered": 0, "Interview": 1, "Interview Scheduling": 2,
+        "Screening": 3, "Applied": 4, "Shortlisted": 5, "To Apply": 6,
+    }
+    rows.sort(key=lambda job: (rank.get(job.status, 7), -job.id))
+    return [
+        {"id": job.id, "title": job.title, "status": job.status,
+         "applied_at": job.applied_at.isoformat() if job.applied_at else ""}
+        for job in rows
+    ]
+
+
 @app.get("/api/email/applications/pending")
 def list_pending_email_applications(
     db: Session = Depends(get_db),
@@ -5235,6 +6071,7 @@ def list_pending_email_applications(
                 "last_seen": r.last_seen.isoformat() if r.last_seen else "",
                 "email_count": r.email_count or 1,
                 "snippet": r.snippet or "",
+                "candidate_jobs": _pending_candidate_jobs(db, r.company),
             }
             for r in rows
         ],
@@ -5242,11 +6079,29 @@ def list_pending_email_applications(
 
 
 @app.post("/api/email/applications/pending/{pending_id}/accept")
-def accept_pending_email_application(pending_id: int, db: Session = Depends(get_db)):
-    """Tracks the staged application: creates/updates Company + Job and marks it accepted."""
+def accept_pending_email_application(
+    pending_id: int,
+    db: Session = Depends(get_db),
+    job_id: Optional[int] = None,
+):
+    """Tracks the staged application: attaches to ``job_id`` when given, else creates/updates one.
+
+    Attaching is how a mail whose subject names no role still lands on the application it belongs
+    to ("interview confirmation" for a row tracked under a different title).
+    """
     pending = db.query(PendingEmailApplication).get(pending_id)
     if not pending or pending.state != "pending":
         return {"ok": False, "detail": "Not found or already resolved."}
+    if job_id:
+        target = db.query(Job).filter(Job.id == int(job_id)).first()
+        if target is None:
+            return {"ok": False, "detail": "That application no longer exists."}
+        target_company = (target.company.name if target.company else "") or ""
+        if _company_key(target_company) != _company_key(pending.company):
+            return {
+                "ok": False,
+                "detail": f"That application belongs to {target_company or 'another employer'}.",
+            }
     ev = {
         "company": pending.company,
         "domain": pending.domain or "",
@@ -5259,8 +6114,11 @@ def accept_pending_email_application(pending_id: int, db: Session = Depends(get_
         # next mail in that thread inherits this application.
         "message_id": pending.message_id or "",
         "thread_id": pending.thread_id or "",
+        "target_job_id": job_id or None,
     }
-    job = _ensure_tracked_job_for_email_event(db, ev)
+    job = db.query(Job).filter(Job.id == int(job_id)).first() if job_id else None
+    if job is None:
+        job = _ensure_tracked_job_for_email_event(db, ev)
     if not job:
         return {"ok": False, "detail": "Could not create a tracked job."}
     # Tracking an application is not just "make a row": the email's outcome (interview, rejection,
@@ -5570,14 +6428,16 @@ def _execute_external_sync(
         email_events = []
         used_api = False
         api_error = None
+        api_busy = False
         fallback_error = None
+        gmail_state: Dict[str, Any] = {}
         # API-first when connected; otherwise restricted browser fallback.
         if is_gmail_configured():
             api_stats: Dict[str, Any] = {}
             try:
-                from backend.gmail_client import run_gmail_sync
+                from backend.gmail_client import GmailSyncBusy, run_gmail_sync
 
-                email_events = run_gmail_sync(db, stats=api_stats)
+                email_events = run_gmail_sync(db, stats=api_stats, state_out=gmail_state)
                 used_api = True
                 # A *first* alert pass that matches nothing means the query or the granted
                 # scope is wrong — not that the mailbox is quiet — so fall back once.
@@ -5587,13 +6447,17 @@ def _execute_external_sync(
                 ):
                     api_error = "Gmail API matched no alert mail on a first run"
                     used_api = False
+            except GmailSyncBusy as busy_err:
+                api_busy = True
+                api_error = str(busy_err)
+                logger.info(f"Gmail API sync skipped: {busy_err}")
             except Exception as api_err:
                 api_error = str(api_err)
                 logger.warning(
                     f"Gmail API path failed, using browser fallback: {api_err}"
                 )
 
-        if not used_api:
+        if not used_api and not api_busy:
             details.append(
                 "Gmail API not connected; using restricted browser fallback."
                 if not api_error
@@ -5625,9 +6489,22 @@ def _execute_external_sync(
             details.append(
                 f"Gmail opportunity tracked: '{opp['title']}' at {opp['company']}."
             )
+        if used_api:
+            # Commit this stage, then advance the cursor: a later stage failing must not leave a
+            # cursor pointing past messages whose dedup marks were rolled back.
+            db.commit()
+            if gmail_state:
+                from backend.gmail_client import save_sync_state
+
+                save_sync_state(gmail_state)
 
         # Honest channel outcome: "0 emails" is only meaningful when the API path ran.
-        if used_api:
+        if api_busy:
+            channel_status.record(
+                outcomes, "gmail", channel_status.OK,
+                "a Gmail sync was already running; this trigger was skipped",
+            )
+        elif used_api:
             channel_status.record(
                 outcomes, "gmail", channel_status.OK, f"{emails_checked} message(s) matched"
             )
@@ -6318,6 +7195,9 @@ def audit_job_score(
         job.match_gaps_json = json.dumps(g)
         job.match_partials_json = json.dumps(p)
         job.match_analysis = _match_analysis_text(result["assessment"], None)
+        job.score_input_hash = score_input_hash(
+            job.description or "", job.scored_resume_fingerprint or ""
+        )
         if record:
             record.applied = True
         db.commit()
@@ -6344,6 +7224,9 @@ def _apply_scoring_result(job: Job, result, provenance: dict) -> None:
     job.match_strengths_json = json.dumps(result.strengths)
     job.match_gaps_json = json.dumps(result.gaps)
     job.match_partials_json = json.dumps(result.partials)
+    job.score_input_hash = score_input_hash(
+        job.description or "", provenance.get("scored_resume_fingerprint") or ""
+    )
 
 
 @app.post("/api/jobs/{job_id}/rescore", response_model=JobOut)

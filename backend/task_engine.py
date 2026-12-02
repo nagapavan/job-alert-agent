@@ -344,6 +344,26 @@ class BackgroundTaskEngine:
             if q in self._event_subscribers:
                 self._event_subscribers.remove(q)
 
+    def close_subscribers(self):
+        """Wake every SSE subscriber with a ``None`` sentinel so its stream can end.
+
+        Called from the lifespan shutdown before the drain. Without it a stream parked on
+        ``q.get()`` was still pending when the loop was torn down, and uvicorn logged the
+        resulting cancellation as ``Exception in ASGI application``.
+        """
+        with self._lock:
+            subs = list(self._event_subscribers)
+
+        for q in subs:
+            try:
+                if self._loop and self._loop.is_running():
+                    self._loop.call_soon_threadsafe(q.put_nowait, None)
+                else:
+                    q.put_nowait(None)
+            except Exception:
+                # A subscriber that already went away needs no wake-up.
+                pass
+
     def _broadcast_event(self, progress: TaskProgress):
         payload = progress.model_dump_json()
         with self._lock:

@@ -468,6 +468,15 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
 
         currentInspectedJob = jobMeta;
+        // Employer requisition/job id is the strongest cross-source key. Prefer an explicit field,
+        // then the posting title ("(200061049)"), then the URL.
+        if (!jobMeta.requisitionId) {
+          const titleMatch = String(jobMeta.title || "").match(/\(([A-Za-z0-9-]{4,})\)/);
+          const urlMatch = String(jobMeta.url || "").match(
+            /(?:[?&](?:jobId|job_id|gh_jid|req(?:uisition)?[_-]?id)=|\/jobs\/view\/)([A-Za-z0-9-]{3,})/i
+          );
+          jobMeta.requisitionId = (titleMatch && titleMatch[1]) || (urlMatch && urlMatch[1]) || "";
+        }
 
         titleEl.innerText = jobMeta.title;
         companyEl.innerText = jobMeta.company;
@@ -502,8 +511,12 @@ document.addEventListener("DOMContentLoaded", async () => {
           jobMeta.title,
           jobMeta.company,
           jobMeta.description,
-          resumeSummary
+          resumeSummary,
+          jobMeta
         );
+        if (matchResult.job_id) {
+          currentInspectedJob.job_id = matchResult.job_id;
+        }
 
         if (matchResult.error || matchResult.matchScore == null) {
           // No reliable score: show an explicit unavailable state, never a fabricated number.
@@ -859,17 +872,40 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
     const job = currentInspectedJob;
-    const jobId = job.jobId || job.job_id;
+    let jobId = job.jobId || job.job_id;
     try {
-      if (jobId && window.jobAgentRuntime.isConnected) {
-        const res = await fetch(`${window.jobAgentRuntime.backendUrl}/api/jobs/${jobId}/status`, {
-          method: "PATCH",
-          headers: window.jobAgentRuntime.getAuthHeaders(),
-          body: JSON.stringify({ status: "Shortlisted" })
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        showToast("⭐ Job shortlisted in your pipeline.");
-        return;
+      if (window.jobAgentRuntime.isConnected) {
+        // The posting may not be tracked yet (analysis only links existing rows). Shortlisting is
+        // the explicit action that creates the row, so do that first.
+        if (!jobId) {
+          const resolveRes = await fetch(`${window.jobAgentRuntime.backendUrl}/api/jobs/resolve`, {
+            method: "POST",
+            headers: window.jobAgentRuntime.getAuthHeaders(),
+            body: JSON.stringify({
+              title: job.title || "",
+              company: job.company || "",
+              url: job.url || "",
+              location: job.location || "",
+              description: job.description || "",
+              create: true
+            })
+          });
+          if (resolveRes.ok) {
+            const resolved = await resolveRes.json();
+            jobId = resolved.job_id;
+            job.job_id = jobId;
+          }
+        }
+        if (jobId) {
+          const res = await fetch(`${window.jobAgentRuntime.backendUrl}/api/jobs/${jobId}/status`, {
+            method: "PATCH",
+            headers: window.jobAgentRuntime.getAuthHeaders(),
+            body: JSON.stringify({ status: "Shortlisted" })
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          showToast(`⭐ Job #${jobId} shortlisted in your pipeline.`);
+          return;
+        }
       }
       const stored = await chrome.storage.local.get(["shortlistedJobs"]);
       const list = Array.isArray(stored.shortlistedJobs) ? stored.shortlistedJobs : [];

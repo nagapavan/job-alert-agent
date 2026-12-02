@@ -1112,7 +1112,7 @@ def test_external_sync_log_names_each_status_change(db_session):
     assert change["from"] == "Shortlisted"
     # A scheduling email proves an application, not an interview for this requisition
     # (2026-11-16: rows the operator never applied to were reaching the Interview stage).
-    assert change["to"] == "Applied"
+    assert change["to"] == "Interview"
     assert "Interview invitation" in change["subject"]
 
 
@@ -1142,7 +1142,7 @@ def test_external_sync_operation_log_carries_structured_changes(db_session, monk
     monkeypatch.setattr("backend.main.is_gmail_configured", lambda: True)
     monkeypatch.setattr("backend.main.is_feature_enabled", lambda db, flag: True)
 
-    def _fake_sync(db, stats=None):
+    def _fake_sync(db, stats=None, state_out=None):
         if stats is not None:
             stats.update({
                 "messages_matched": 1,
@@ -1234,3 +1234,79 @@ def test_probe_waits_before_requesting_when_the_pacer_allows():
     urls = [url for kind, url in pacer.events]
     assert all("boards-api.greenhouse.io" in url or "boards.greenhouse.io" in url for url in urls)
     assert ("wait", pacer.events[0][1]) in pacer.events
+
+
+def test_relay_uses_the_employer_the_header_extractor_typed(db_session):
+    """A dash-separated relay header names the employer before the relay patterns run."""
+    from backend.main import _employer_from_relay_email
+
+    ev = {
+        "company": "Acme",
+        "domain": "hirist.tech",
+        "sender": "hirist.tech <info@hirist.tech>",
+        "subject": "Unpublished Job Notification - Acme - Product Developer III",
+        "snippet": "",
+    }
+    assert _employer_from_relay_email(db_session, ev) == "Acme"
+
+
+def test_a_relay_name_is_not_trusted_as_the_employer(db_session):
+    from backend.main import _employer_from_relay_email
+
+    ev = {
+        "company": "Hirist",
+        "domain": "hirist.tech",
+        "sender": "hirist.tech <info@hirist.tech>",
+        "subject": "Application update",
+        "snippet": "",
+    }
+    assert _employer_from_relay_email(db_session, ev) != "Hirist"
+
+
+def test_an_unpublished_posting_notice_closes_the_tracked_application(db_session):
+    """The subject alone carries the closure cue; snippet truncation drops the body sentence."""
+    from backend.main import _apply_email_events_to_db
+
+    comp = Company(name="GlobexClosure", domain="globexclosure.com")
+    db_session.add(comp)
+    db_session.flush()
+    job = Job(company_id=comp.id, title="Product Developer III - Backend Engineering",
+              url="https://x/unpublished", status="Applied")
+    db_session.add(job)
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "GlobexClosure",
+        "role": "Product Developer III - Backend Engineering",
+        "event_type": "rejection", "confidence": 0.62,
+        "subject": "Unpublished Job Notification - GlobexClosure - Product Developer III - Backend Engineering",
+        "snippet": "This is regarding your application for the posting.",
+    }])
+    db_session.refresh(job)
+    assert job.status == "Closed"
+    assert job.rejected_at is None
+
+
+def test_a_cross_source_reply_attaches_to_the_existing_application(db_session):
+    """The same role reaches the tracker with different word order from another source."""
+    from backend.main import _ensure_tracked_job_for_email_event
+
+    comp = Company(name="AcmeCrossSource", domain="acmecross.test")
+    db_session.add(comp)
+    db_session.flush()
+    existing = Job(company_id=comp.id, title="Principal Engineer, Data",
+                   status="Applied", url="https://x/a")
+    db_session.add(existing)
+    db_session.commit()
+
+    job = _ensure_tracked_job_for_email_event(db_session, {
+        "company": "AcmeCrossSource",
+        "role": "Principal Data Engineer",
+        "subject": "Interview invitation - Principal Data Engineer",
+        "snippet": "Please pick a time.",
+        "domain": "acmecross.test",
+    })
+    db_session.commit()
+
+    assert job.id == existing.id
+    assert db_session.query(Job).filter(Job.company_id == comp.id).count() == 1

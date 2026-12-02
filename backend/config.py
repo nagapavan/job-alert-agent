@@ -313,6 +313,9 @@ _GMAIL_DEFAULTS = {
     # Why the connection is not usable, surfaced in the UI instead of a bare
     # "Client saved — not connected." Both are non-secret diagnostics.
     "token_expired_at": "", "last_error": "",
+    # User-configured discovery sources: Gmail labels and extra sender domains. Empty means the
+    # built-in allowlist + auto-discovered job labels only.
+    "status_labels": "", "extra_senders": "",
 }
 
 
@@ -323,7 +326,8 @@ def _read_gmail_settings() -> dict:
     try:
         raw = json.loads(GMAIL_SETTINGS_FILE.read_text("utf-8"))
         for key in ("client_id", "token_email", "history_id", "connected_at",
-                    "token_expired_at", "last_error", "oauth_state"):
+                    "token_expired_at", "last_error", "oauth_state",
+                    "status_labels", "extra_senders"):
             settings[key] = raw.get(key) or ""
         for key in ("client_secret", "refresh_token", "code_verifier"):
             token = raw.get(key) or ""
@@ -346,7 +350,7 @@ def is_gmail_configured() -> bool:
 def save_gmail_settings(client_id=None, client_secret=None, refresh_token=None,
                         token_email=None, history_id=None, connected_at=None,
                         code_verifier=None, token_expired_at=None, last_error=None,
-                        oauth_state=None) -> dict:
+                        oauth_state=None, status_labels=None, extra_senders=None) -> dict:
     """Persists Gmail settings, encrypting sensitive fields. None leaves a value unchanged."""
     current = _read_gmail_settings()
     for key, value in (
@@ -355,6 +359,7 @@ def save_gmail_settings(client_id=None, client_secret=None, refresh_token=None,
         ("history_id", history_id), ("connected_at", connected_at),
         ("code_verifier", code_verifier), ("token_expired_at", token_expired_at),
         ("last_error", last_error), ("oauth_state", oauth_state),
+        ("status_labels", status_labels), ("extra_senders", extra_senders),
     ):
         if value is not None:
             current[key] = value
@@ -370,6 +375,8 @@ def save_gmail_settings(client_id=None, client_secret=None, refresh_token=None,
         "token_expired_at": current["token_expired_at"],
         "last_error": current["last_error"],
         "oauth_state": current["oauth_state"],
+        "status_labels": current["status_labels"],
+        "extra_senders": current["extra_senders"],
     }
     write_private_file(GMAIL_SETTINGS_FILE, json.dumps(payload, indent=2))
     return current

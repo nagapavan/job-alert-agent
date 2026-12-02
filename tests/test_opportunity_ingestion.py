@@ -7,7 +7,7 @@ import base64
 from unittest.mock import MagicMock, patch
 
 from backend.database import Company, Job
-from backend.playwright_app import classify_email, EMAIL_REJECTION_PHRASES
+from backend.playwright_app import classify_email
 from backend.scraper import (
     extract_company_and_role_from_email_header,
     _resolve_role_from_email,
@@ -211,7 +211,10 @@ def test_thank_you_for_interest_with_rejection_cue_is_rejection():
 
 
 def test_over_broad_application_status_phrase_removed():
-    assert "application status" not in EMAIL_REJECTION_PHRASES
+    # "application status" used to be a rejection phrase; it must never decide a category.
+    assert classify_email(
+        "Application status", "We have received your application.", "jobs@acme.com"
+    )["category"] != "rejection"
 
 # -------------------------------------------------------------
 # LinkedIn alert digests: read the structured block, never the department name

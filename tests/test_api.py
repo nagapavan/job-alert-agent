@@ -284,6 +284,15 @@ def test_job_crud_and_status_tracking():
     in_progress = client.get("/api/jobs?in_progress_only=true").json()
     assert len(in_progress) == 1
 
+    # 5b. Multi-status filter (tracker column visibility)
+    multi = client.get("/api/jobs?statuses=Applied,Screening").json()
+    assert [j["id"] for j in multi] == [job_id]
+    assert client.get("/api/jobs?statuses=Offered,Rejected").json() == []
+
+    counts = client.get("/api/jobs/counts").json()
+    assert counts["counts"].get("Applied") == 1
+    assert counts["total"] >= 1
+
     # 6. Move status to 'Not Interested'
     dismiss_res = client.patch(
         f"/api/jobs/{job_id}/status", json={"status": "Not Interested"}
@@ -1490,6 +1499,36 @@ def test_user_preferences_roundtrip_and_feature_flags():
     )
 
 
+def test_user_ui_state_roundtrip_and_partial_merge():
+    """UI state (tracker columns/stage chips) persists server-side so it survives a port change,
+    a private window or another browser; a partial PUT must not drop the other key."""
+    upd = client.put(
+        "/api/preferences",
+        json={"ui": {"tracker_columns": ["Shortlisted", "Applied", "Applied", "  Closed "]}},
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["ui"]["tracker_columns"] == ["Shortlisted", "Applied", "Closed"]
+    # Partial update keeps the previously stored key.
+    upd = client.put("/api/preferences", json={"ui": {"tracker_statuses": ["Applied", 7, "Offered"]}})
+    assert upd.status_code == 200, upd.text
+    ui = upd.json()["ui"]
+    assert ui["tracker_columns"] == ["Shortlisted", "Applied", "Closed"]
+    assert ui["tracker_statuses"] == ["Applied", "Offered"]
+    # Unknown keys and non-list values are dropped rather than persisted.
+    upd = client.put("/api/preferences", json={"ui": {"theme": "dark", "tracker_columns": "Saved"}})
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["ui"] == {
+        "tracker_columns": ["Shortlisted", "Applied", "Closed"],
+        "tracker_statuses": ["Applied", "Offered"],
+    }
+    # Persisted across requests.
+    assert client.get("/api/preferences").json()["ui"]["tracker_columns"] == [
+        "Shortlisted",
+        "Applied",
+        "Closed",
+    ]
+
+
 def test_user_extra_skills_roundtrip_and_dedupe():
     """The user-owned extra-skills profile round-trips through /api/preferences and is
     normalized (dedupe + trim) so it can be merged on top of resume-extracted skills."""
@@ -2508,3 +2547,33 @@ def test_a_new_scan_ignores_a_stale_stop_request(mock_recs, mock_alerts, mock_sa
 
     assert res.status_code == 200
     assert mock_alerts.called, "a stale stop must not skip the scan"
+
+
+def test_skip_suggestions_endpoint_is_advisory(db_session):
+    from backend.ai_helper import index_dismissed_job_pattern
+
+    for title in ("Platform Engineer", "Backend Engineer"):
+        index_dismissed_job_pattern(
+            job_title=title, job_description="Kubernetes.", db=db_session, company_name="Acme"
+        )
+    db_session.commit()
+
+    res = client.get("/api/preferences/skip-suggestions")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["min_count"] == 2
+    assert any(s["topic"] == "kubernetes" and s["count"] >= 2 for s in body["suggestions"])
+    # Nothing is written until the operator accepts a suggestion.
+    assert "kubernetes" not in (client.get("/api/preferences").json()["skip_topics"] or "")
+
+
+def test_gmail_mail_sources_roundtrip():
+    """Labels and extra senders are product settings, not environment-only switches."""
+    res = client.post("/api/gmail/credentials", json={
+        "status_labels": "Jobs/Applications, Call invites",
+        "extra_senders": "acme.com, globex.test",
+    })
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status_labels"] == "Jobs/Applications, Call invites"
+    assert body["extra_senders"] == "acme.com, globex.test"

@@ -19,7 +19,7 @@ content.
 | §7 | Privacy and opt-in guardrails |
 | §10 | Performance optimisation strategies |
 | §11 | Security implementation details |
-| §12.11 | Graceful shutdown drain |
+| §12.11 | Graceful shutdown and the clean-exit contract |
 | §13 | Reliability policies (Google Jobs cooldown, embedding chain, extension mode) |
 
 ---
@@ -247,7 +247,7 @@ Explicit "Run now" passes `force=True` to bypass the gate for a single manual ru
 
 ---
 
-### 12.11 Graceful shutdown (`backend/shutdown.py`)
+### 12.11 Graceful shutdown and clean exit (`backend/shutdown.py`)
 
 The app runs several daemon threads (scheduler, task engine, LLM queue) and owns a single-user
 Playwright profile. Without a drain, an abrupt `kill`/`Ctrl-C` abandoned in-flight work and often
@@ -255,11 +255,64 @@ left Chromium's `SingletonLock` behind, so the next launch raised `BrowserProfil
 
 ```python
 # backend/main.py
-@app.on_event("shutdown")
-def _graceful_shutdown_drain():
-    from backend.shutdown import run_shutdown
-    run_shutdown()
+@asynccontextmanager
+async def _lifespan(application):
+    _bootstrap_runtime()
+    _install_shutdown_signal_hook()      # records the signal, then delegates to uvicorn
+    ...
+    try:
+        yield
+    finally:
+        await _graceful_shutdown_drain()  # wake SSE streams, yield, then run_shutdown()
 ```
+
+#### The exit-flow contract
+
+uvicorn's `Server.shutdown` runs in this exact order:
+
+1. close the listeners and call `connection.shutdown()` on every open connection;
+2. `_wait_tasks_to_complete()` — wait for `server_state.connections` / `.tasks`
+   (`Waiting for connections to close. (CTRL+C to force quit)`);
+3. **only then** send the ASGI lifespan shutdown event, i.e. run our drain.
+
+Everything below follows from that order, and each point has already caused a regression:
+
+- **The lifespan drain cannot unblock step 2.** A stream parked on an await that the drain would
+  wake is woken too late. A second Ctrl-C then sets `force_exit`, uvicorn cancels the stream, and
+  because `run_asgi` logs every `BaseException`, a normal cancellation appears as
+  `ERROR: Exception in ASGI application ... CancelledError` (plus a `KeyboardInterrupt` traceback
+  from `capture_signals`). The sentinel in `_graceful_shutdown_drain` is a **second** line of
+  defence, not the primary one.
+- **Every streaming response must be able to end on the first signal.** `GET /api/tasks/events`
+  checks `shutdown.is_shutdown_requested()` on each poll and keeps the poll short (1 s); the
+  15 s heartbeat is decoupled from the poll interval. Any new `StreamingResponse`, long-poll or
+  WebSocket must do the same: poll `is_shutdown_requested()` (or react to `http.disconnect`) at a
+  bounded interval, so the response completes and the connection leaves `server_state.connections`.
+- **`connection.shutdown()` is not a disconnect.** It only flips `keep_alive` for an in-flight
+  response; the app is not notified. Do not rely on `request.is_disconnected()` to fire at
+  shutdown, and do not assume a signal arrives as an ASGI message.
+
+**Allowed signal code.** `main._install_shutdown_signal_hook` chains a handler *in front of*
+uvicorn's bound `handle_exit`: it records the signal (`shutdown.note_shutdown_signal()`) and then
+delegates. uvicorn still owns the shutdown decision, so `--reload`, `--workers` and standalone all
+behave identically. It is installed only when the active handler really is uvicorn's
+`handle_exit`, so tests and other servers are untouched.
+
+`note_shutdown_signal()` sets a lock-free bool exposed as `is_shutdown_requested()`. It is
+deliberately separate from `_shutting_down`: that one is the one-shot gate for `run_shutdown`, and
+setting it early would skip the drain entirely.
+
+> **Do NOT replace uvicorn's signal handler.** Uvicorn owns `SIGTERM`/`SIGINT` and fires the ASGI
+> shutdown lifecycle on every graceful path (`--reload` child, `--workers`, standalone). Because the
+> ASGI app is imported during `Server._serve`, a handler of our own would clobber uvicorn's, and
+> both prior alternatives broke `--reload`:
+>
+> - raising out of the handler aborted uvicorn's event loop and killed the reloader parent;
+> - swallowing the signal left the child alive, so the reloader blocked forever in `process.join()`.
+>
+> Chaining (record, then delegate) is fine; replacing is not. See
+> `reasoning/2026-10-16-graceful-shutdown-on-signals.md` and
+> `reasoning/2026-12-01-sse-shutdown-cancellation.md`.
 
 **Drain order** (`run_shutdown` → `_drain`, bounded by `DRAIN_DEADLINE_SECONDS = 10.0`):
 
@@ -279,15 +332,19 @@ teardown can never raise. During a drain, `GET /api/health` reports `status: "sh
 is public and polled and each probe is a serial HTTP call. Provider discovery, and the worker-pool
 sizing that follows it, belong to `GET /api/llm/status` (memoised 30 s) and to the LLM settings write.
 
-> **Do NOT register your own signal handlers.** Uvicorn owns `SIGTERM`/`SIGINT` and fires the ASGI
-> shutdown lifecycle on every graceful path (`--reload` child, `--workers`, standalone). Because the
-> ASGI app is imported during `Server._serve`, anything we registered would clobber uvicorn's
-> handler, and both prior alternatives broke `--reload`:
->
-> - raising out of the handler aborted uvicorn's event loop and killed the reloader parent;
-> - swallowing the signal left the child alive, so the reloader blocked forever in `process.join()`.
->
-> Keep the drain in the lifecycle. See `reasoning/2026-10-16-graceful-shutdown-on-signals.md`.
+**Verification.** The exit path is guarded at three levels, and the full flow is reproduced with
+real signals rather than unit tests alone:
+
+- `tests/test_shutdown.py` — the hook records the signal *and* still calls uvicorn's handler; it
+  installs nothing when the active handler is not uvicorn's.
+- `tests/test_task_engine.py` — the SSE stream ends on the sentinel *and* on the first signal flag.
+- `tests/test_app_lifecycle.py` — the lifespan installs the hook and runs the drain.
+
+End-to-end: start a throwaway instance on another port with a temp `DATABASE_URL` and
+`JOB_ALERT_AGENT_NO_SCHEDULER=1`, hold `curl -N http://127.0.0.1:<port>/api/tasks/events` open, and
+send one `SIGINT`. It must exit in ~1 s with no `Exception in ASGI application` and no
+`KeyboardInterrupt`. Disabling the hook reproduces the old behaviour (still alive after 5 s, then a
+traceback on the second signal), which is the A/B check to run if this ever regresses.
 
 **Gotcha:** `LLMQueue` is a `PriorityQueue` — never push a `None` sentinel, because `heappop` cannot
 compare `None` against the tuple keys.

@@ -73,6 +73,13 @@ _SENIORITY = [
     ("intern", ("intern", "trainee", "apprentice")),
 ]
 
+# Coarse rank for the levels above: higher is more senior. One shared table so the feature
+# gradient, the requirement status and the resume signal cannot drift apart.
+SENIORITY_RANK = {
+    "intern": 0, "junior": 1, "mid": 2, "senior": 3, "lead": 4,
+    "staff": 5, "principal": 6, "manager": 7, "director": 8,
+}
+
 _EDUCATION = [
     ("phd", ("phd", "ph.d", "doctorate", "doctoral")),
     ("master", ("master", "m.s.", "m.s", "m.sc", "m.sc.", "mba", "msc", "ms", "ma", "m.tech", "mtech", "m.e.", "m.eng")),

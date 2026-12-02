@@ -705,8 +705,12 @@ def test_accepting_a_pending_email_records_its_outcome(db_session):
 # A scheduling email proves an application, not an interview (2026-11-16)
 # -------------------------------------------------------------
 
-def test_interview_email_on_a_never_applied_row_marks_it_applied(db_session):
-    """Never assert an interview stage for an application this tracker has no evidence of."""
+def test_interview_email_on_a_strong_match_promotes_a_discovery_row(db_session):
+    """A mail that names THIS row (exact title) may move the stage and records applied_at.
+
+    Weak attribution still only proves an application; the anti-phantom guarantee is carried by
+    the attribution tier, not by freezing every discovery row at "Applied".
+    """
     from backend.main import _apply_email_events_to_db
 
     comp = Company(name="Initech", domain="initech.com")
@@ -734,17 +738,10 @@ def test_interview_email_on_a_never_applied_row_marks_it_applied(db_session):
 
     db_session.expire_all()
     moved = db_session.get(Job, job.id)
-    assert moved.status == "Applied"
+    assert moved.status == "Interview"
     assert moved.applied_at is not None
-    assert moved.interview_scheduled_at is None
-    assert changes and changes[0]["to"] == "Applied"
-    event = (
-        db_session.query(ApplicationEvent)
-        .filter(ApplicationEvent.job_id == job.id)
-        .order_by(ApplicationEvent.id.desc())
-        .first()
-    )
-    assert "proves an application, not an interview" in event.description
+    assert moved.interview_scheduled_at is not None
+    assert changes and changes[0]["to"] == "Interview"
 
 
 def test_interview_email_on_an_applied_row_still_moves_to_interview(db_session):
@@ -779,7 +776,7 @@ def test_interview_email_on_an_applied_row_still_moves_to_interview(db_session):
     assert moved.interview_scheduled_at is not None
 
 
-def test_screening_email_on_a_never_applied_row_marks_it_applied(db_session):
+def test_screening_email_on_a_strong_match_promotes_a_discovery_row(db_session):
     from backend.main import _apply_email_events_to_db
 
     comp = Company(name="Hooli", domain="hooli.com")
@@ -805,4 +802,415 @@ def test_screening_email_on_a_never_applied_row_marks_it_applied(db_session):
     )
 
     db_session.expire_all()
-    assert db_session.get(Job, job.id).status == "Applied"
+    promoted = db_session.get(Job, job.id)
+    assert promoted.status == "Screening"
+    assert promoted.applied_at is not None
+
+
+def test_staging_after_the_pair_was_triaged_does_not_raise(db_session):
+    """A second mail for an accepted/ignored (company, role) must not hit the UNIQUE key.
+
+    The staging lookup used to filter on state="pending", so once the operator accepted or
+    ignored a card the next mail for the same pair violated uq_pending_email_company_role and
+    aborted the whole sync run.
+    """
+    from backend.database import PendingEmailApplication
+    from backend.main import _stage_email_application
+
+    db_session.add(PendingEmailApplication(
+        company="Acme", role="Staff Engineer", event_type="interview", confidence=0.9,
+        state="accepted",
+    ))
+    db_session.commit()
+
+    staged = _stage_email_application(db_session, {
+        "company": "Acme", "domain": "acme.com", "role": "Staff Engineer",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Interview confirmation", "snippet": "Schedule a time",
+    })
+    db_session.commit()
+
+    assert staged is False
+    assert db_session.query(PendingEmailApplication).count() == 1
+
+
+def test_staging_two_mails_for_one_pair_in_a_single_run(db_session):
+    """Two mails for the same (company, role) in one pass must stage once, not abort the run.
+
+    The session runs with autoflush off, so the first staged row is not query-visible; the
+    second insert used to violate uq_pending_email_company_role and roll the whole sync back.
+    """
+    from backend.database import PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+
+    db_session.autoflush = False
+    event = {
+        "company": "Acme", "domain": "greenhouse.io", "role": "Staff Engineer",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Interview confirmation", "snippet": "Schedule a time",
+    }
+    _apply_email_events_to_db(db_session, [dict(event), dict(event)])
+    db_session.commit()
+
+    rows = db_session.query(PendingEmailApplication).all()
+    assert len(rows) == 1
+    assert rows[0].email_count == 2
+
+
+def test_staging_survives_a_concurrent_duplicate_insert(db_session):
+    """A duplicate staged by another session must not abort the run.
+
+    The lookup is forced to miss (as it would if the other session's row were still uncommitted),
+    so the insert hits the UNIQUE key; the savepoint must absorb it and leave the session usable.
+    """
+    from backend.database import PendingEmailApplication
+    from backend import main as app
+
+    event = {
+        "company": "Acme", "domain": "acme.com", "role": "Staff Engineer",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Interview confirmation", "snippet": "Schedule a time",
+    }
+    assert app._stage_email_application(db_session, event) is True
+    db_session.flush()  # the row now exists, exactly as the other session would have written it
+
+    original = app._find_staged_card
+    app._find_staged_card = lambda *_args, **_kwargs: None  # simulate the race window
+    try:
+        assert app._stage_email_application(db_session, event) is False
+    finally:
+        app._find_staged_card = original
+
+    db_session.commit()
+    assert db_session.query(PendingEmailApplication).count() == 1
+
+
+def test_relay_mail_without_a_company_still_reaches_the_relay_parser(db_session):
+    """`Application Successful: <Employer> - …` arrives via an ATS, so extraction names no company.
+
+    Dropping the event at `if company:` meant the relay parser never ran and the application was
+    lost. The event must be emitted with an empty company and recovered downstream.
+    """
+    from backend.database import PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+    from backend import gmail_client
+
+    events = [{
+        "company": "", "domain": "hirist.tech",
+        "role": "Principal Software Engineer - Backend (8-13 yrs)",
+        "event_type": "application_received", "confidence": 0.65,
+        "subject": "Application Successful: Acme - Principal Software Engineer - Backend (8-13 yrs)",
+        "snippet": "Application Confirmed",
+        "sender": "hirist.tech <noreply@hirist.tech>",
+    }]
+    _apply_email_events_to_db(db_session, events)
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Acme"
+
+
+def test_agency_label_resolves_to_the_tracked_company(db_session):
+    """`Bell-integration` (sender domain) is the tracked `Bell Integration`, not a new employer."""
+    from backend.database import Company, PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+
+    db_session.add(Company(name="Bell Integration", domain="bell-integration.com"))
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "Bell-integration", "domain": "bell-integration.com",
+        "role": "Principal Developer", "event_type": "interview", "confidence": 0.65,
+        "subject": "Interview invitation - Principal Developer",
+        "snippet": "Please share your availability", "sender": "jobs@bell-integration.com",
+    }])
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Bell Integration"
+
+
+def test_rebrand_domain_resolves_from_the_subject(db_session):
+    """A pre-rebrand sender domain maps to the tracked company named in the mail."""
+    from backend.database import Company, PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+
+    db_session.add(Company(name="Everpure", domain="everpure.com"))
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "Purestorage", "domain": "purestorage.com",
+        "role": "Software Engineer", "event_type": "interview", "confidence": 0.65,
+        "subject": "Everpure Video Interview Confirmation",
+        "snippet": "You are invited to attend the Everpure technical interview",
+        "sender": "recruiter@purestorage.com",
+    }])
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Everpure"
+
+
+def test_a_role_shaped_company_never_captures_the_employer(db_session):
+    """A tracked row named "Backend" is not the employer of "… - Backend (8-13 yrs)".
+
+    The subject-mention fallback matched any tracked name, so a junk company minted from an
+    earlier mail swallowed an unrelated application.
+    """
+    from backend.database import Company, PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+
+    db_session.add_all([Company(name="Backend"), Company(name="Acme")])
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "Whatfix", "domain": "hirist.tech",
+        "role": "Principal Software Engineer - Backend (8-13 yrs)",
+        "event_type": "application_received", "confidence": 0.65,
+        "subject": "Application Successful: Whatfix - Principal Software Engineer - Backend (8-13 yrs)",
+        "snippet": "Application Confirmed", "sender": "hirist.tech <noreply@hirist.tech>",
+    }])
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Whatfix"
+
+
+def test_accepting_a_card_can_attach_it_to_an_existing_application(db_session):
+    """A role-less invite attaches to the tracked row instead of minting a second one."""
+    from backend.database import Company, EmailApplicationLink, Job, PendingEmailApplication
+    from backend.main import accept_pending_email_application
+
+    comp = Company(name="Everpure", domain="everpure.com")
+    db_session.add(comp)
+    db_session.flush()
+    job = Job(company_id=comp.id, title="Member of Technical Staff, Kernel",
+              url="https://x/everpure", status="Shortlisted")
+    db_session.add(job)
+    db_session.flush()
+    card = PendingEmailApplication(
+        company="Everpure", domain="purestorage.com", role="Software Engineer",
+        event_type="interview", confidence=0.65, state="pending",
+        message_id="msg-attach", thread_id="thread-attach",
+    )
+    db_session.add(card)
+    db_session.commit()
+
+    result = accept_pending_email_application(card.id, job_id=job.id, db=db_session)
+    assert result["ok"] is True
+    assert result["job_id"] == job.id
+
+    db_session.expire_all()
+    moved = db_session.get(Job, job.id)
+    assert moved.status == "Interview"
+    assert moved.applied_at is not None
+    assert db_session.query(Job).count() == 1            # no second row
+    assert db_session.get(PendingEmailApplication, card.id).state == "accepted"
+    assert db_session.query(EmailApplicationLink).filter_by(message_id="msg-attach").count() == 1
+
+
+def test_attaching_to_a_different_employer_is_rejected(db_session):
+    from backend.database import Company, Job, PendingEmailApplication
+    from backend.main import accept_pending_email_application
+
+    acme = Company(name="Acme")
+    globex = Company(name="Globex")
+    db_session.add_all([acme, globex])
+    db_session.flush()
+    other = Job(company_id=globex.id, title="Engineer", url="https://x/globex", status="Applied")
+    card = PendingEmailApplication(
+        company="Acme", role="Engineer", event_type="interview", confidence=0.9, state="pending",
+    )
+    db_session.add_all([other, card])
+    db_session.commit()
+
+    result = accept_pending_email_application(card.id, job_id=other.id, db=db_session)
+    assert result["ok"] is False
+    assert "belongs to" in result["detail"]
+
+
+def test_the_queue_offers_the_employers_applications(db_session):
+    from backend.database import Company, Job, PendingEmailApplication
+    from backend.main import list_pending_email_applications
+
+    comp = Company(name="Everpure", domain="everpure.com")
+    db_session.add(comp)
+    db_session.flush()
+    db_session.add(Job(company_id=comp.id, title="Member of Technical Staff, Kernel",
+                       url="https://x/e", status="Shortlisted"))
+    db_session.add(PendingEmailApplication(
+        company="Everpure", role="Software Engineer", event_type="interview",
+        confidence=0.65, state="pending",
+    ))
+    db_session.commit()
+
+    payload = list_pending_email_applications(db=db_session)
+    assert payload["count"] == 1
+    candidates = payload["items"][0]["candidate_jobs"]
+    assert [c["title"] for c in candidates] == ["Member of Technical Staff, Kernel"]
+
+
+def test_relay_subject_with_the_role_first_resolves_the_employer(db_session):
+    """`Application Successful: <Role> - <Employer>` used to file the application under the role."""
+    from backend.database import PendingEmailApplication
+    from backend.main import _apply_email_events_to_db
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "", "domain": "hirist.tech",
+        "role": "Tech Lead",
+        "event_type": "application_received", "confidence": 0.65,
+        "subject": "Application Successful: Tech Lead - Globex - Engineering",
+        "snippet": "Application Confirmed", "sender": "hirist.tech <noreply@hirist.tech>",
+    }])
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Globex"
+
+
+def test_a_prose_receipt_from_the_employer_creates_a_tracked_application(db_session):
+    """An unknown employer domain still tracks: the receipt names both employer and role."""
+    from backend.database import Job
+    from backend.main import _apply_email_events_to_db
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "AcmeReceiptTest", "domain": "acmereceipt.test",
+        "role": "Principal Software Engineer - Data",
+        "event_type": "application_received", "confidence": 0.8,
+        "subject": "Thanks for applying to AcmeReceiptTest! - Thanks for applying to "
+                   "Principal Software Engineer - Data at AcmeReceiptTest",
+        "snippet": "",
+        "sender": "AcmeReceiptTest Hiring Team <careers@acmereceipt.test>",
+    }])
+
+    job = db_session.query(Job).filter(
+        Job.title.like("Principal Software Engineer - Data%")
+    ).first()
+    assert job is not None
+    assert job.status == "Applied"
+
+
+def test_scheduling_mail_without_application_word_is_staged(db_session):
+    from backend.main import _apply_email_events_to_db
+    # A screen-confirmation mail says "confirm your screen" and "time slot", never
+    # "application". It was classified as an interview and then dropped by the cue gate
+    # after being marked processed, so it could never be re-evaluated (2026-11-30).
+    _apply_email_events_to_db(db_session, [
+        {
+            "company": "Acme", "domain": "greenhouse.io", "role": "Staff Engineer",
+            "event_type": "interview", "confidence": 0.65,
+            "subject": "Action Requested: Please confirm your screen with Acme",
+            "snippet": "As discussed, we'd like to set up time for a screen. "
+                       "Please confirm your time slot.",
+        }
+    ])
+    db_session.commit()
+    assert db_session.query(Job).count() == 0
+    assert db_session.query(PendingEmailApplication).count() == 1
+
+
+def test_status_mail_without_stage_change_is_recorded_as_evidence(db_session):
+    from backend.main import _apply_email_events_to_db
+    from backend.database import EmailApplicationLink
+
+    company = Company(name="Acme", domain="acme.com")
+    db_session.add(company)
+    db_session.flush()
+    job = Job(
+        company_id=company.id,
+        title="Principal Engineer (200061049)",
+        status="Interview",
+        requisition_id="200061049",
+        applied_at=datetime.datetime(2026, 11, 17, tzinfo=datetime.timezone.utc),
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    event = {
+        "company": "Acme", "domain": "acme.com", "role": "Principal Engineer",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Screen with Acme - Principal Engineer (200061049)",
+        "snippet": "Please confirm your time slot.",
+        "sender": "Recruiter <recruiter@acme.com>",
+        "date": "Tue, 17 Nov 2026 12:08:00 +0000",
+        "message_id": "evidence-message-1", "thread_id": "thread-1",
+    }
+    _apply_email_events_to_db(db_session, [event])
+    db_session.commit()
+
+    descriptions = [
+        row.description or ""
+        for row in db_session.query(ApplicationEvent).filter_by(job_id=job.id)
+    ]
+    assert any("no stage change" in text for text in descriptions)
+    assert job.status == "Interview"
+    assert db_session.query(EmailApplicationLink).filter_by(
+        message_id="evidence-message-1"
+    ).count() == 1
+
+    # Re-processing the same message must not append a second copy.
+    _apply_email_events_to_db(db_session, [event])
+    db_session.commit()
+    assert db_session.query(ApplicationEvent).filter_by(job_id=job.id).count() == len(descriptions)
+
+
+def test_esign_vendor_is_a_relay_and_employer_comes_from_the_envelope(db_session):
+    """A DocuSign envelope names the signing vendor first; the employer is in the subject."""
+    from backend.main import (
+        _apply_email_events_to_db,
+        _employer_from_relay_email,
+        _is_relay_sender,
+        _pending_candidate_jobs,
+    )
+
+    company = Company(name="Acme", domain="acme.com")
+    db_session.add(company)
+    db_session.flush()
+    job = Job(company_id=company.id, title="Staff Engineer", status="Interview",
+              applied_at=datetime.datetime(2026, 11, 10, tzinfo=datetime.timezone.utc))
+    db_session.add(job)
+    db_session.commit()
+
+    event = {
+        "company": "Docusign", "domain": "docusign.net", "role": None,
+        "event_type": "offer", "confidence": 0.8,
+        "subject": "Docusign - Acme India Private Limited Offer Letter - Jane Doe",
+        "snippet": "Acme Recruiting sent you a document to review and sign. "
+                   "We are thrilled to present you with an Offer of Employment.",
+        "sender": "DocuSign <dse@docusign.net>",
+        "date": "Tue, 01 Dec 2026 10:00:00 +0000",
+        "message_id": "envelope-1", "thread_id": "envelope-thread-1",
+    }
+
+    assert _is_relay_sender(event) is True
+    assert _employer_from_relay_email(db_session, event) == "Acme"
+
+    _apply_email_events_to_db(db_session, [event])
+    db_session.commit()
+
+    # No DocuSign application row: the card belongs to the tracked employer.
+    assert db_session.query(Company).filter(Company.name.ilike("docusign")).count() == 0
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Acme"
+    assert card.role == "Open Role"
+    # The card can offer the employer's live applications for attachment.
+    candidates = _pending_candidate_jobs(db_session, "Acme")
+    assert [row["id"] for row in candidates] == [job.id]
+
+
+def test_pending_candidates_lead_with_the_furthest_application(db_session):
+    """A role-less mail should offer the interview row first, not the newest discovery row."""
+    from backend.main import _pending_candidate_jobs
+
+    company = Company(name="Globex", domain="globex.com")
+    db_session.add(company)
+    db_session.flush()
+    applied = Job(company_id=company.id, title="Staff Engineer", status="Applied",
+                  applied_at=datetime.datetime(2026, 11, 10, tzinfo=datetime.timezone.utc))
+    interview = Job(company_id=company.id, title="Principal Engineer", status="Interview",
+                    applied_at=datetime.datetime(2026, 11, 1, tzinfo=datetime.timezone.utc))
+    db_session.add_all([applied, interview])
+    db_session.commit()
+
+    rows = _pending_candidate_jobs(db_session, "Globex")
+    assert [row["id"] for row in rows] == [interview.id, applied.id]

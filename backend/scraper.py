@@ -1524,6 +1524,10 @@ _EMAIL_ATS_DOMAINS = {
     # their name is never the employer (a "Goodtime" application row was created this way).
     "goodtime.io", "modernloop.io", "calendly.com", "hirevue.com", "sparkhire.com",
     "vidcruiter.com", "paradox.ai", "eightfold.ai", "phenompeople.com",
+    # E-signature notifications ("<Vendor> - <Employer> Offer Letter"): the signing vendor is
+    # never the employer, and its own brand appears in the subject (a DocuSign envelope was
+    # filed as a DocuSign application). Only the e-sign domain, not the employer's own domain.
+    "docusign.net",
     # Enterprise recruiting clouds: <tenant>.cloud.oracle.com is an Oracle Recruiting tenant,
     # so the vendor would otherwise be filed as the employer (a JPMorgan mail became "Oracle").
     "cloud.oracle.com", "successfactors.com",
@@ -1672,6 +1676,60 @@ _RELAY_INTERVIEW_ROLE_RES = (
 )
 
 
+# Invitation subjects often carry the recruiter's greeting after the role:
+# "Interview Invite - <Employer> - Principal Software Architect-Hyderabad - Hi <Name> We are pleased"
+_GREETING_TAIL_RE = re.compile(
+    r"\s*[-\u2013\u2014]\s*(?:hi|hello|dear|greetings|good\s+(?:morning|afternoon|evening))\b.*$",
+    re.I,
+)
+
+
+_DASH_SEGMENT_RE = re.compile(r"\s+[-–—]\s+")
+
+
+def _typed_dash_segments(text: str):
+    """``(company, role)`` from a dash-separated relay header.
+
+    Job boards write ``<notice> - <Company> - <Role> - <Team>``. Segments must *type* as a
+    company and a title before either is trusted, so ordinary prose with dashes is left alone.
+    """
+    segments = [s.strip() for s in _DASH_SEGMENT_RE.split(text or "") if s.strip()]
+    if len(segments) < 3:
+        return None, None
+    kinds = [classify_segment(segment) for segment in segments]
+    title_index = next((i for i, (kind, _) in enumerate(kinds) if kind == "title"), None)
+    if title_index is None:
+        return None, None
+    # The employer is the last company-typed segment *before* the title; a leading notice
+    # ("Interview invitation", "Application update") types as a company often enough that it
+    # must not win.
+    company_index = None
+    for index in range(title_index - 1, -1, -1):
+        kind, value = kinds[index]
+        if kind != "company":
+            continue
+        if re.search(r"\b(?:notification|invitation|application|interview|update|alert|status|"
+                     r"unpublished|reminder|thanks|applying|great news|received)\b", value, re.I):
+            continue
+        company_index = index
+        break
+    if company_index is None:
+        return None, None
+    titles = []
+    for kind, value in kinds[title_index:]:
+        if kind != "title":
+            continue
+        # A greeting or exclamation marks prose ("Hi Candidate! Thanks for applying to …"), not
+        # a title segment, however many role words it happens to contain.
+        if "!" in value or re.match(r"^(?:hi|hello|hey|thanks|thank you|great news|we(?:'ve| have))\b",
+                                    value, re.I):
+            break
+        titles.append(value)
+    if not titles:
+        return None, None
+    return kinds[company_index][1], " - ".join(titles)
+
+
 def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
     """Resolves a role title from an email, preferring the broad opportunity phrase regex.
 
@@ -1685,11 +1743,30 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
         for pattern in _RELAY_INTERVIEW_ROLE_RES:
             match = pattern.search(subject)
             if match:
-                title = match.group(1).strip().strip(" .,-–—")
+                title = _GREETING_TAIL_RE.sub("", match.group(1).strip().strip(" .,-–—")).strip()
                 # The capture is a sentence fragment unless it actually names a role
                 # ("for your interviews with Microsoft" is not a title).
                 if 3 <= len(title) <= 90 and looks_like_role(title):
                     return title
+
+    # "Thanks for applying to <Role> at <Company>" and "We've received your application for the
+    # <Role> Position" name the role in prose; the generic regex below would collapse both to a
+    # role noun ("Software Engineer") and lose the specialisation.
+    for pattern in (
+        r".*(?:applying|applied)\s+(?:to|for)\s+(?:the\s+)?(.+?)\s+at\s+",
+        r".*(?:application|applied)\s+for\s+(?:the\s+)?(.{3,120}?)\s+(?:position|role|opening)\b",
+    ):
+        # Greedy prefix: "Thanks for applying to Lyric! - Hi X! Thanks for applying to <Role> at
+        # Lyric" repeats the phrase, and only the last occurrence names the role.
+        match = re.search(pattern, subject or "", re.I)
+        if match:
+            title = match.group(1).strip(" .,-–—")
+            if 3 <= len(title) <= 110 and looks_like_role(title):
+                return title
+
+    _dash_company, dash_role = _typed_dash_segments(subject)
+    if dash_role and looks_like_role(dash_role):
+        return dash_role
 
     for source in (subject, snippet):
         if not source:
@@ -1704,6 +1781,7 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
         qualifier = re.match(r"(\s*[(\-,\/][^:.\n|]{1,50})", source[m.end():])
         if qualifier:
             title = f"{title}{qualifier.group(1).rstrip(' ,')}".strip()
+        title = _GREETING_TAIL_RE.sub("", title).strip()
         return title or None
     for r in _load_role_titles():
         if re.search(r"\b" + re.escape(r) + r"\b", subject, re.IGNORECASE):
@@ -1763,6 +1841,10 @@ def _employer_from_subject(subject: str) -> Optional[str]:
     card = parse_pipe_card(subject)
     if card and card.get("company"):
         return card["company"]
+
+    dash_company, _dash_role = _typed_dash_segments(subject)
+    if dash_company:
+        return dash_company
 
     # "<title> | <employer>" headers: the right-most segment that *types* as a company wins.
     # Typing is what stops "… | Remote" from being stored as an employer.

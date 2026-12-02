@@ -10,9 +10,9 @@ behind, so the next launch raised ``BrowserProfileBusy``.
 Uvicorn installs its own SIGTERM/SIGINT handler when the server starts
 (``Server.capture_signals`` -> ``handle_exit``), which sets an internal ``should_exit``
 flag and then runs uvicorn's graceful shutdown (including the ASGI shutdown event). We
-therefore do **not** register signal handlers ourselves: the ASGI app is imported during
-``Server._serve``, so anything we registered would clobber uvicorn's, and both
-alternatives were observed to break ``--reload``:
+therefore never **replace** that handler: the ASGI app is imported during ``Server._serve``,
+so a handler of our own would clobber uvicorn's, and both alternatives were observed to
+break ``--reload``:
 
 - raising out of our handler aborted uvicorn's event loop and killed the reloader parent
   (clean drain, no reload, dead port);
@@ -21,6 +21,11 @@ alternatives were observed to break ``--reload``:
 
 The drain lives in the ASGI **shutdown** lifecycle (see ``main.py``), which uvicorn calls
 on every graceful-exit path: ``--reload`` child, ``--workers``, and standalone.
+
+``main.py`` does chain one small handler *in front of* uvicorn's (it records the signal and
+then delegates), because uvicorn waits for open connections **before** sending the lifespan
+shutdown event. Without that early notice a parked SSE stream blocked the first Ctrl-C and a
+second one force-quit the process. See ``note_shutdown_signal`` below.
 """
 from __future__ import annotations
 
@@ -34,11 +39,32 @@ DRAIN_DEADLINE_SECONDS = 10.0
 
 _state_lock = threading.Lock()
 _shutting_down = False
+# Set by the signal hook in ``main.py`` as soon as the server is asked to stop, which is
+# *before* uvicorn runs its lifespan shutdown. A plain bool (no lock) so a signal handler can
+# set it safely, mirroring ``_shutting_down``.
+_signal_received = False
 
 
 def is_shutting_down() -> bool:
     """True once a shutdown signal has been received (or teardown started)."""
     return _shutting_down
+
+
+def note_shutdown_signal() -> None:
+    """Record a stop request before the lifespan shutdown runs.
+
+    uvicorn's ``Server.shutdown`` waits for open connections *before* it sends the ASGI
+    lifespan shutdown event, so a stream parked on its queue kept the first Ctrl-C waiting
+    until a second one set ``force_exit`` and cancelled it. Flagging the signal early lets
+    the SSE streams end on their own; see ``main.py``'s signal hook.
+    """
+    global _signal_received
+    _signal_received = True
+
+
+def is_shutdown_requested() -> bool:
+    """True as soon as the server is asked to stop, not only once the drain starts."""
+    return _shutting_down or _signal_received
 
 
 def _mark_shutting_down() -> bool:

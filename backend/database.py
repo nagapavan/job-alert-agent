@@ -124,6 +124,10 @@ class ResumeChunk(Base):
     )
     section = Column(String(50), default="other")   # skills | role | project | education
     text = Column(Text, nullable=False)
+    # Position within the resume's chunk list, and a hash of ``text`` so a re-index can tell an
+    # unchanged chunk from an edited one without re-embedding it.
+    ordinal = Column(Integer, default=0, nullable=False)
+    content_hash = Column(String(64), nullable=True)
     embedding = Column(SafeVector(384), nullable=True)
     embedding_model = Column(String(128), nullable=True)
     embedding_dim = Column(Integer, nullable=True)
@@ -174,6 +178,13 @@ class Job(Base):
     # row without guessing from company + title (2026-11-16 attribution audit).
     requisition_id = Column(String(64), nullable=True, index=True)
     requisition_source = Column(String(32), nullable=True)
+
+    # Where `description` came from. Application-status emails used to store the mail body as the
+    # description, which is not a JD and must not be scored as one.
+    description_source = Column(String(32), nullable=True)  # portal | email_snippet | manual | unknown
+    # Hash of (JD text + resume fingerprint + scoring version) that produced match_score. A
+    # mismatch means the stored score is stale even if the resume version is unchanged.
+    score_input_hash = Column(String(64), nullable=True)
 
     # True only when match_score came from a real AI analysis (vs. a source/baseline/saved default)
     match_scored = Column(Boolean, default=False)
@@ -390,6 +401,8 @@ class ProcessedEmail(Base):
     id = Column(Integer, primary_key=True, index=True)
     message_id = Column(String(255), unique=True, index=True, nullable=False)
     processed_at = Column(DateTime, default=utc_now)
+    # Which classifier vocabulary decided this message; older rows are re-evaluated once.
+    classifier_version = Column(Integer, default=0, nullable=False)
 
 
 class PendingEmailApplication(Base):
@@ -508,6 +521,7 @@ class UserPreference(Base):
     excluded_companies = Column(Text, default=DEFAULT_EXCLUDED_COMPANIES)  # comma-separated name/domain blocklist
     skip_topics = Column(Text, default="")  # comma-separated skill/keyword blocklist (titles + JDs)
     extra_skills_json = Column(Text, default="[]")  # user-owned skills added on top of resume-extracted ones (JSON list)
+    ui_json = Column(Text, default="{}")  # UI state (visible tracker columns/stage chips, ...) (JSON)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
 
@@ -623,6 +637,16 @@ def get_scoring_config(db) -> dict:
             except (TypeError, ValueError):
                 pass
     return config
+
+
+def get_ui_state(db) -> dict:
+    """Returns the persisted UI state (JSON-decoded; empty dict when unset/corrupt)."""
+    pref = get_user_preferences(db)
+    try:
+        stored = json.loads(pref.ui_json or "{}")
+    except Exception:
+        return {}
+    return stored if isinstance(stored, dict) else {}
 
 
 def get_consents(db) -> dict:
@@ -918,6 +942,19 @@ def _auto_migrate(engine) -> None:
                     )
                 if "requisition_source" not in col_names:
                     conn.execute(text("ALTER TABLE jobs ADD COLUMN requisition_source VARCHAR(32);"))
+                if "description_source" not in col_names:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN description_source VARCHAR(32);"))
+                    # Application-status mails stored the mail body as the description. Label those
+                    # rows so the UI can mark the score as "no JD" instead of comparing it to a
+                    # portal-scored posting.
+                    conn.execute(
+                        text(
+                            "UPDATE jobs SET description_source = 'email_snippet' "
+                            "WHERE source = 'Gmail Application' AND description_source IS NULL;"
+                        )
+                    )
+                if "score_input_hash" not in col_names:
+                    conn.execute(text("ALTER TABLE jobs ADD COLUMN score_input_hash VARCHAR(64);"))
                 # Hot query paths (finding 9): URL-keyed dedupe on every ingested posting, an
                 # unbounded created_at ORDER BY, and company joins. create_all only builds these
                 # for a fresh database, so existing ones are migrated here.
@@ -1004,8 +1041,32 @@ def _auto_migrate(engine) -> None:
                     conn.execute(text("ALTER TABLE user_preferences ADD COLUMN skip_topics TEXT DEFAULT '';"))
                 if "extra_skills_json" not in col_names:
                     conn.execute(text("ALTER TABLE user_preferences ADD COLUMN extra_skills_json TEXT DEFAULT '[]';"))
+                if "ui_json" not in col_names:
+                    conn.execute(text("ALTER TABLE user_preferences ADD COLUMN ui_json TEXT DEFAULT '{}';"))
         except Exception as mig_err:
             logger.error(f"Schema auto-migration failed for table 'user_preferences': {mig_err}")
+
+    if "processed_emails" in existing_tables:
+        try:
+            col_names = {c["name"] for c in inspector.get_columns("processed_emails")}
+            with engine.begin() as conn:
+                if "classifier_version" not in col_names:
+                    conn.execute(text(
+                        "ALTER TABLE processed_emails ADD COLUMN classifier_version INTEGER DEFAULT 0;"
+                    ))
+        except Exception as mig_err:
+            logger.error(f"Schema auto-migration failed for table 'processed_emails': {mig_err}")
+
+    if "resume_chunks" in existing_tables:
+        try:
+            col_names = {c["name"] for c in inspector.get_columns("resume_chunks")}
+            with engine.begin() as conn:
+                if "ordinal" not in col_names:
+                    conn.execute(text("ALTER TABLE resume_chunks ADD COLUMN ordinal INTEGER DEFAULT 0;"))
+                if "content_hash" not in col_names:
+                    conn.execute(text("ALTER TABLE resume_chunks ADD COLUMN content_hash VARCHAR(64);"))
+        except Exception as mig_err:
+            logger.error(f"Schema auto-migration failed for table 'resume_chunks': {mig_err}")
 
     if "dismissed_job_patterns" in existing_tables:
         try:

@@ -17,8 +17,10 @@ from backend import shutdown
 def reset_shutdown_state():
     """Isolate module-level shutdown state between tests."""
     shutdown._shutting_down = False
+    shutdown._signal_received = False
     yield
     shutdown._shutting_down = False
+    shutdown._signal_received = False
 
 
 class TestFlag:
@@ -26,6 +28,13 @@ class TestFlag:
         assert shutdown._mark_shutting_down() is True
         assert shutdown._mark_shutting_down() is False
         assert shutdown.is_shutting_down() is True
+
+    def test_a_signal_is_recorded_without_starting_the_drain(self):
+        """The early flag must not consume the one-shot drain."""
+        shutdown.note_shutdown_signal()
+        assert shutdown.is_shutdown_requested() is True
+        assert shutdown.is_shutting_down() is False
+        assert shutdown._mark_shutting_down() is True
 
 
 class TestNoSignalHijacking:
@@ -44,6 +53,54 @@ class TestNoSignalHijacking:
     def test_module_exposes_only_drain_api(self):
         for name in ("run_shutdown", "is_shutting_down", "_drain"):
             assert hasattr(shutdown, name)
+
+
+class TestSignalHookChainsToUvicorn:
+    """main.py may run code *in front of* uvicorn's handler, never instead of it."""
+
+    @staticmethod
+    def _fake_uvicorn_handler(calls):
+        class FakeServer:
+            def handle_exit(self, sig, frame):
+                calls.append(sig)
+
+        # ``_uvicorn_owns_signal`` identifies uvicorn by the owner's module.
+        FakeServer.__module__ = "uvicorn.server"
+        return FakeServer().handle_exit
+
+    def test_it_records_the_signal_and_delegates(self, monkeypatch):
+        import signal
+
+        from backend import main as main_module
+
+        calls = []
+        handler = self._fake_uvicorn_handler(calls)
+        installed = {}
+
+        monkeypatch.setattr(main_module, "_shutdown_signal_hook_installed", False)
+        monkeypatch.setattr(signal, "getsignal", lambda sig: handler)
+        monkeypatch.setattr(signal, "signal", lambda sig, h: installed.__setitem__(sig, h))
+
+        main_module._install_shutdown_signal_hook()
+        assert set(installed) == {signal.SIGINT, signal.SIGTERM}
+
+        installed[signal.SIGINT](signal.SIGINT, None)
+        assert shutdown.is_shutdown_requested() is True
+        assert calls == [signal.SIGINT], "uvicorn's handler must still run"
+
+    def test_it_leaves_other_handlers_alone(self, monkeypatch):
+        """Without uvicorn's handler (pytest, gunicorn) nothing is installed."""
+        import signal
+
+        from backend import main as main_module
+
+        installed = []
+        monkeypatch.setattr(main_module, "_shutdown_signal_hook_installed", False)
+        monkeypatch.setattr(signal, "getsignal", lambda sig: signal.default_int_handler)
+        monkeypatch.setattr(signal, "signal", lambda sig, h: installed.append(sig))
+
+        main_module._install_shutdown_signal_hook()
+        assert installed == []
 
 
 class TestDrain:
