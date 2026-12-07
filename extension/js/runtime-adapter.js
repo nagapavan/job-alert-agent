@@ -392,6 +392,18 @@ class JobAgentRuntimeAdapter {
         });
         if (resp.ok) {
           const res = await resp.json();
+          if (res.insufficient_evidence || res.analysis_source === "insufficient") {
+            // A thin extraction is not an error and must not fall through to the on-device
+            // model, which would invent a score from the same short text.
+            return {
+              matchScore: null,
+              analysis: res.feedback || "Not enough requirements could be extracted from this posting to score it.",
+              analysis_source: "insufficient",
+              job_id: res.job_id || resolvedJobId || null,
+              error: "insufficient_evidence",
+              mode: "connected"
+            };
+          }
           if (res.match_score == null || res.analysis_source === "error") {
             backendError = res.error || "The backend could not produce a score for this posting.";
             console.warn("Backend could not produce a match score:", backendError);
@@ -507,7 +519,7 @@ class JobAgentRuntimeAdapter {
       lines.push(`⛔ Not eligible: ${String(data.ineligibility_reason).trim()}`);
       lines.push("");
     }
-    lines.push(`Match Alignment: ${score}%`, "");
+    lines.push(`Match Alignment: ${score == null ? "Not scored" : `${score}%`}`, "");
     lines.push("Key Strengths Detected:");
     lines.push(strengths.length ? strengths.map(s => `• ${s}`).join("\n") : "• No direct strengths detected.");
     lines.push("");

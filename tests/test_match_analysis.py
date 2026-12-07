@@ -10,15 +10,24 @@ the deterministic path cannot produce any requirements.
 from unittest.mock import patch
 
 from conftest import test_client as client
-from backend.database import Resume
+from backend.database import Job, Resume
 from backend.config import encrypt_data
 from backend.match_scoring import RequirementAssessment, RequirementItem, compute_match
 
+import json
 
-def _add_active_resume(db_session, text="Alice Cloud Engineer. Skills: Python, AWS, Kubernetes."):
+
+def _add_active_resume(
+    db_session,
+    text="Alice Cloud Engineer. Skills: Python, AWS, Kubernetes.",
+    parsed=None,
+):
     resume = Resume(
         filename="resume.md",
         content_encrypted=encrypt_data(text),
+        parsed_json_encrypted=(
+            encrypt_data(json.dumps(parsed)) if parsed is not None else None
+        ),
         is_active=True,
     )
     db_session.add(resume)
@@ -278,5 +287,104 @@ def test_match_analyze_unverified_requirements_yield_no_score(mock_assess, db_se
     assert res.status_code == 200
     data = res.json()
     assert data["match_score"] is None
-    assert data["analysis_source"] == "llm"
+    assert data["analysis_source"] == "insufficient"
+    assert data["insufficient_evidence"] is True
     assert data["unverified"] == ["Clearance"]
+
+
+def test_match_analyze_seniority_only_description_yields_no_score(db_session):
+    """A title-only description used to produce 100% from the title's seniority alone."""
+    _add_active_resume(
+        db_session,
+        text="Principal Engineer. Python, Java, Kubernetes.",
+        parsed={
+            "summary": "Principal Engineer",
+            "experience": [{"title": "Principal Engineer", "dates": "2018 - 2026"}],
+            "skills": ["Python", "Java", "Kubernetes"],
+            "education": [],
+        },
+    )
+    res = client.post("/api/match/analyze", json={
+        "job_title": "Principal Engineer",
+        "job_description": "Principal Engineer\nHyderabad, India\nA role on our team.",
+    })
+    assert res.status_code == 200
+    data = res.json()
+    assert data["match_score"] is None
+    assert data["analysis_source"] == "insufficient"
+    assert data["insufficient_evidence"] is True
+    assert data["apply_recommendation"] == "unknown"
+
+
+def test_match_analyze_ineligible_posting_recommends_skip(db_session):
+    """A preference rejection must not sit next to 'Apply'."""
+    _add_active_resume(db_session)
+
+    class _Filter:
+        def rejection_reason(self, *a):
+            return "work_mode"
+
+    with patch("backend.preference_filter.PreferenceFilter.from_db", return_value=_Filter()):
+        res = client.post("/api/match/analyze", json={
+            "job_title": "Backend Engineer",
+            "job_description": "We need Python, Kubernetes, Terraform and AWS.",
+        })
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["eligible"] is False
+    assert data["ineligibility_reason"] == "work_mode"
+    assert data["apply_recommendation"] == "skip"
+    assert data["match_score"] is not None
+    assert data["insufficient_evidence"] is False
+
+
+@patch("backend.main.assess_job_requirements")
+def test_match_analyze_llm_seniority_only_yields_no_score(mock_assess, db_session):
+    """The LLM path inherits the same evidence guard as the deterministic path."""
+    _add_active_resume(db_session)
+    mock_assess.side_effect = lambda *a, **k: _result([
+        RequirementItem(text="principal level", kind="seniority", status="met"),
+    ])
+    res = client.post("/api/match/analyze", json={
+        "job_title": _NO_SIGNAL_TITLE,
+        "job_description": _NO_SIGNAL_JD,
+    })
+    data = res.json()
+    assert data["match_score"] is None
+    assert data["analysis_source"] == "insufficient"
+    assert data["insufficient_evidence"] is True
+
+
+@patch("backend.main._deterministic_match", return_value=None)
+@patch("backend.main.assess_job_requirements")
+def test_match_analyze_insufficient_does_not_persist_a_score(
+    mock_assess, _mock_det, db_session
+):
+    """An insufficient analysis keeps its explanation but must not mark the row scored."""
+    _add_active_resume(db_session)
+    job = Job(
+        company_id=1,
+        title="Engineer",
+        url="https://example.test/job",
+        status="To Apply",
+    )
+    db_session.add(job)
+    db_session.commit()
+    db_session.refresh(job)
+
+    mock_assess.side_effect = lambda *a, **k: _result([
+        RequirementItem(text="principal level", kind="seniority", status="met"),
+    ])
+    jd = "Requirements: We are looking for a motivated individual to join our team. " * 5
+    res = client.post("/api/match/analyze", json={
+        "job_title": "Engineer",
+        "job_description": jd,
+        "job_id": job.id,
+        "persist": True,
+    })
+
+    db_session.refresh(job)
+    assert res.json()["match_score"] is None
+    assert job.match_score is None
+    assert job.match_scored is False

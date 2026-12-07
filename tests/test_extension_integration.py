@@ -400,4 +400,22 @@ def test_workatastartup_extractor_strips_markdown_and_derives_company():
     assert "a[href*='/companies/']" in helper
 
 
+def test_sidepanel_never_scores_a_tab_title_as_a_description():
+    """A title-only fallback produced 100% from the title's seniority alone (week-48)."""
+    src = _read("sidepanel/sidepanel.js")
+    # The extraction fallback no longer substitutes the tab title for the JD.
+    assert 'description: "",' in src
+    # Every host needs real prose, not just LinkedIn.
+    assert 'const minDescLen = jobMeta.atsType === "linkedin" ? 200 : 120;' in src
+    assert "const tooShortToScore = descLen < minDescLen;" in src
+
+
+def test_runtime_adapter_surfaces_insufficient_evidence_without_falling_back():
+    """A thin extraction must not fall through to the on-device model and invent a score."""
+    src = _read("js/runtime-adapter.js")
+    assert 'res.insufficient_evidence || res.analysis_source === "insufficient"' in src
+    assert 'analysis_source: "insufficient"' in src
+    assert 'score == null ? "Not scored"' in src
+
+
 

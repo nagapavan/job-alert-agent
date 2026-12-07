@@ -218,7 +218,7 @@ from backend.database import (
 from backend.llm_queue import LLMPriority
 from backend.matchers import check_title_match
 from backend.workflow import build_workflow
-from backend.match_scoring import ScoringConfig
+from backend.match_scoring import ScoringConfig, evidence_is_sufficient
 from backend.observability import sanitize_log_details, setup_observability  # noqa: F401 - re-exported for tests
 from backend.parser import (
     RESUME_PARSER_VERSION,
@@ -1089,6 +1089,7 @@ class MatchAnalyzeResponse(BaseModel):
     over_qualified: bool = False
     eligible: bool = True
     ineligibility_reason: Optional[str] = None
+    insufficient_evidence: bool = False
     requirements: List[Dict[str, Any]] = Field(default_factory=list)
     unverified: List[str] = Field(default_factory=list)
     score_method: Optional[str] = None
@@ -4165,7 +4166,7 @@ def _persist_analysis_on_job(
     description: str,
     active_resume,
     *,
-    score: float,
+    score: Optional[float],
     band: str,
     recommendation: str,
     strengths: List[str],
@@ -4190,9 +4191,13 @@ def _persist_analysis_on_job(
     )
     fingerprint = getattr(active_resume, "fingerprint", None) if active_resume else None
     job.match_score = score
-    job.match_scored = True
-    job.score_method = method or SCORING_VERSION
-    job.match_scored_at = datetime.datetime.now(datetime.timezone.utc)
+    # An "insufficient evidence" analysis keeps the explanation but is not a score: marking the
+    # row scored would make the dashboard show a stale/blank number as if it had been judged.
+    job.match_scored = score is not None
+    job.score_method = (method or SCORING_VERSION) if score is not None else None
+    job.match_scored_at = (
+        datetime.datetime.now(datetime.timezone.utc) if score is not None else None
+    )
     job.match_band = band
     job.apply_recommendation = recommendation
     job.match_strengths_json = json.dumps(strengths or [])
@@ -4327,7 +4332,10 @@ def analyze_job_match_endpoint(
             must_coverage=det_match_details["must_coverage"],
             nice_coverage=det_match_details["nice_coverage"],
             over_qualified=det_match_details["over_qualified"],
-            analysis_source="classifier",
+            analysis_source=(
+                "insufficient" if det_match_details.get("insufficient_evidence") else "classifier"
+            ),
+            insufficient_evidence=bool(det_match_details.get("insufficient_evidence")),
             resume_available=True,
             match_method=det_match_details["method"],
             score_method=det_match_details["score_method"],
@@ -4393,21 +4401,36 @@ def analyze_job_match_endpoint(
     eligible, ineligibility_reason = _check_eligibility(
         db, payload.job_title, payload.location, description
     )
+    # The LLM can return a thin assessment too; never let one seniority/education line become
+    # a 100% score. Eligibility outranks the model's recommendation.
+    insufficient = not evidence_is_sufficient(assessment)
+    recommendation = match.apply_recommendation
+    if not eligible:
+        recommendation = "skip"
+    if insufficient:
+        recommendation = "unknown"
 
     response = MatchAnalyzeResponse(
-        match_score=match.score,
+        match_score=None if insufficient else match.score,
         strengths=strengths,
         gaps=gaps,
         partials=partials,
-        feedback=assessment.summary or "",
-        analysis_source="llm",
-        band=match.band,
-        apply_recommendation=match.apply_recommendation,
+        feedback=(
+            "Only a few verifiable requirements could be extracted from this posting. "
+            "No score is shown because the description may be incomplete; open the full "
+            "posting and retry."
+            if insufficient
+            else (assessment.summary or "")
+        ),
+        analysis_source="insufficient" if insufficient else "llm",
+        band="Unknown" if insufficient else match.band,
+        apply_recommendation=recommendation,
         must_coverage=match.must_coverage,
         nice_coverage=match.nice_coverage,
         over_qualified=match.over_qualified,
         eligible=eligible,
         ineligibility_reason=ineligibility_reason,
+        insufficient_evidence=insufficient,
         requirements=[r.model_dump() for r in assessment.requirements],
         unverified=match.unverified,
         score_method=match.method,
@@ -4420,14 +4443,14 @@ def analyze_job_match_endpoint(
             payload,
             description,
             active_resume,
-            score=match.score,
-            band=match.band,
-            recommendation=match.apply_recommendation,
+            score=None if insufficient else match.score,
+            band="Unknown" if insufficient else match.band,
+            recommendation=recommendation,
             strengths=strengths,
             gaps=gaps,
             partials=partials,
             method=match.method,
-            feedback=assessment.summary or "",
+            feedback=response.feedback,
         )
     return response
 

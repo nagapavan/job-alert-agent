@@ -206,3 +206,60 @@ def test_default_scoring_config_tracks_the_dataclass():
     cfg = ScoringConfig()
     for name in cfg.__dataclass_fields__:
         assert DEFAULT_SCORING_CONFIG[name] == getattr(cfg, name)
+
+
+def test_evidence_is_sufficient_requires_a_substantive_must_have():
+    """Seniority/education alone must never justify a score (the 100% regression)."""
+    from backend.match_scoring import evidence_is_sufficient
+
+    def _assessment(*items):
+        return RequirementAssessment(requirements=list(items))
+
+    assert not evidence_is_sufficient(
+        _assessment(_req("met", kind="seniority", text="principal level"))
+    )
+    assert not evidence_is_sufficient(
+        _assessment(
+            _req("met", kind="seniority", text="principal level"),
+            _req("met", kind="education", text="Education: bachelor"),
+        )
+    )
+    assert evidence_is_sufficient(
+        _assessment(
+            _req("met", kind="skill", text="Python"),
+            _req("met", kind="seniority", text="principal level"),
+        )
+    )
+    assert evidence_is_sufficient(
+        _assessment(
+            _req("missing", kind="skill", text="Python"),
+            _req("unknown", kind="skill", text="Rust"),
+            _req("met", kind="experience_years", text="5+ years"),
+        )
+    )
+    # A single genuine requirement is a valid (if thin) assessment.
+    assert evidence_is_sufficient(
+        _assessment(_req("met", kind="skill", text="Python"))
+    )
+    assert evidence_is_sufficient(
+        _assessment(_req("partial", kind="experience_years", text="3+ years Golang"))
+    )
+    # An LLM requirement without a kind is substantive by default.
+    assert evidence_is_sufficient(
+        _assessment(_req("met", kind="other", text="Distributed systems"))
+    )
+
+
+def test_compute_match_refuses_seniority_only_by_default():
+    """The guard is the default, so a future caller cannot reintroduce the 100% collapse."""
+    assessment = RequirementAssessment(
+        requirements=[_req("met", kind="seniority", text="principal level")]
+    )
+    result = compute_match(assessment)
+    assert result.score is None
+    assert result.band == "Unknown"
+    assert result.apply_recommendation == UNKNOWN_RECOMMENDATION
+
+    # Pure coverage arithmetic stays available for calibration and unit tests.
+    pure = compute_match(assessment, require_evidence=False)
+    assert pure.score == 100.0

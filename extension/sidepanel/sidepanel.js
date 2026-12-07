@@ -460,7 +460,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           jobMeta = {
             title: tabTitle || "Custom Job Position",
             company: tabUrl.hostname.replace(/www\.|\.com|\.io|\.co|\.org/g, "").toUpperCase(),
-            description: looksLikeChallenge ? "" : (tabTitle || "Target Career Opportunity"),
+            description: "",
             url: tab.url,
             atsType: "custom",
             challenge: looksLikeChallenge
@@ -485,10 +485,11 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         // Anti-bot / verification pages (Google reCAPTCHA interstitial, LinkedIn
         // checkpoint/authwall) must never produce a fabricated score from challenge
-        // text. LinkedIn is also hard-stopped on a too-short/absent description because
-        // its job container is the only valid source; other hosts only stop when empty.
+        // text. A title or meta blurb is not a posting either: scoring it produced a
+        // 100% match from the title's seniority alone, so require real prose on every host.
         const descLen = jobMeta.description ? jobMeta.description.trim().length : 0;
-        const tooShortToScore = jobMeta.atsType === "linkedin" ? descLen < 200 : descLen === 0;
+        const minDescLen = jobMeta.atsType === "linkedin" ? 200 : 120;
+        const tooShortToScore = descLen < minDescLen;
         if (jobMeta.challenge || tooShortToScore) {
           scoreCircle.innerText = "--";
           scoreCircle.style.borderColor = "#f59e0b";

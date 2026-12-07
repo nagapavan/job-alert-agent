@@ -5,7 +5,7 @@ Mail shapes are synthetic (Acme/Globex/Initech); no real message content is used
 
 from unittest.mock import MagicMock, patch
 
-from datetime import date
+from datetime import date, timedelta
 
 from backend import gmail_client
 from backend.database import ProcessedEmail
@@ -210,7 +210,16 @@ def test_the_last_slice_switches_to_the_steady_watermark(
     mock_settings, mock_build, mock_extract, db_session, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(gmail_client, "SYNC_STATE_FILE", tmp_path / "state.json")
-    gmail_client.save_sync_state({"status": {"after": "2026-11-25", "backfill": True, "slice_days": 7}})
+    # Pin the calendar and derive the start from it. A literal start date expires as soon as
+    # the wall clock moves past it: the 7-day slice no longer reaches "today", so the pass
+    # correctly advances instead of switching to the steady watermark.
+    today = date(2026, 12, 7)
+    monkeypatch.setattr(gmail_client, "_utc_today", lambda: today)
+    slice_days = 7
+    start = (today - timedelta(days=slice_days)).isoformat()
+    gmail_client.save_sync_state(
+        {"status": {"after": start, "backfill": True, "slice_days": slice_days}}
+    )
     mock_settings.return_value = dict(SETTINGS)
     mock_extract.return_value = {"company": None, "role": None}
     mock_build.return_value = _service_for("Thank you for applying", "Recruiter <no-reply@acme.test>", "received")
@@ -219,9 +228,7 @@ def test_the_last_slice_switches_to_the_steady_watermark(
     gmail_client.run_gmail_sync(db_session, state_out=state_out)
 
     assert "backfill" not in state_out["status"]
-    assert state_out["status"]["after"] == gmail_client.datetime.now(
-        gmail_client.timezone.utc
-    ).date().isoformat()
+    assert state_out["status"]["after"] == today.isoformat()
 
 
 @patch("backend.scraper.extract_company_and_role_from_email_header")

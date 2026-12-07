@@ -35,6 +35,15 @@ def test_latest_seniority():
     assert latest_seniority(None) == "unknown"
 
 
+def test_latest_seniority_does_not_let_a_summary_override_a_concrete_title():
+    """Week-48 regression: a summary saying "Principal" lifted a Senior role to Principal."""
+    parsed = {
+        "summary": "Principal Engineer with 15 years of experience.",
+        "experience": [{"title": "Senior Software Engineer", "dates": "2019 - Present"}],
+    }
+    assert latest_seniority(parsed) == "senior"
+
+
 def test_estimate_technology_years_sums_projects():
     parsed = {
         "experience": [
