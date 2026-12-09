@@ -72,6 +72,51 @@ def test_finance_and_receipt_noise_never_becomes_a_decision():
     assert classify_email("Your order was delivered", "", "shop@example.com")["category"] == "general"
 
 
+def test_application_sent_to_a_role_is_a_status_event():
+    result = classify_email(
+        "Your application to Staff Backend Engineer at Globex", "", "jobs@jobboard.example"
+    )
+    assert result["category"] == "application_received"
+    assert "application.sent_to" in result["matched"]
+
+
+def test_body_borne_rejection_beats_a_snippet_interview_cue():
+    """The decision sentence sits past the snippet; the body must win."""
+    snippet = "Thanks again for taking the time to interview with the team. Following up with feedback."
+    body = (
+        "We discussed your interview and assessed all applicants. Unfortunately, we will not be "
+        "moving forward with your candidacy for the Senior Backend Engineer position at this time. "
+        "We have decided to pursue other candidates."
+    )
+    assert classify_email("Globex Update", snippet, "jobs@globex.com")["category"] == "interview"
+    assert classify_email("Globex Update", body, "jobs@globex.com")["category"] == "rejection"
+
+
+def test_body_borne_next_round_is_an_interview():
+    body = "Your HR screening round is complete. The technical round is scheduled for next week."
+    assert classify_email("Update from Globex", body, "recruiter@globex.com")["category"] == "interview"
+
+
+def test_round_two_calendar_invite_is_not_guarded_as_personal():
+    calendar = "Google Calendar <calendar-notification@google.com>"
+    assert classify_email("Invitation: Technical Round 2", "", calendar)["category"] == "interview"
+
+
+def test_status_query_fetches_scheduling_vendors_and_body_cues():
+    query = build_status_query()
+    for sender in ("from:goodtime.io", "from:modernloop.io", "from:hirevue.com", "from:karat.com"):
+        assert sender in query, sender
+    for phrase in ('"not moving forward"', '"technical round"', '"screening round"'):
+        assert phrase in query, phrase
+
+
+def test_status_query_can_target_live_employer_names():
+    query = build_status_query(extra_subjects=["Globex", 'Ac"me'])
+    assert 'subject:"Globex"' in query
+    # Quotes are stripped so a name cannot break the query.
+    assert 'subject:"Acme"' in query
+
+
 def test_weak_receipt_stays_below_the_mutation_threshold():
     # "your <brand> application" alone says an application exists, not that it was received:
     # it must land under EMAIL_STATUS_MIN_CONFIDENCE so it is staged, never applied.

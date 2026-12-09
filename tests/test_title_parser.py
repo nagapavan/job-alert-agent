@@ -130,3 +130,18 @@ def test_known_name_prefix_is_a_word_sequence_not_a_substring():
     # Legal suffixes are stripped on both sides before the token comparison.
     assert resolve_company_name("Acme Corporation", known) == "Acme Corp"
     assert resolve_company_name("Globex", known) == "Globex"
+
+
+def test_short_brand_extends_to_tracked_descriptor_name():
+    """A sender-domain brand resolves onto its tracked longer form, by whole words only."""
+    known = ["Redwood Software", "Metabase", "Acme Rocket"]
+
+    assert resolve_company_name("Redwood", known) == "Redwood Software"
+    # A substring is not a word prefix: "Meta" must not become "Metabase".
+    assert resolve_company_name("Meta", known) == "Meta"
+    # The extension must be a descriptor word, not an arbitrary second word.
+    assert resolve_company_name("Acme", known) == "Acme"
+    # Two possible extensions means the short brand is genuinely ambiguous.
+    assert resolve_company_name("Redwood", ["Redwood Software", "Redwood Systems"]) == "Redwood"
+    # An exactly-tracked short brand is already canonical.
+    assert resolve_company_name("Redwood", ["Redwood", "Redwood Software"]) == "Redwood"

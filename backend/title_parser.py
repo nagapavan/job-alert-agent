@@ -29,7 +29,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +186,22 @@ def resolve_company_name(name: str, known_companies: Iterable[str] = ()) -> str:
             best = (len(k_words), k)
     if best[1]:
         return best[1]
+
+    # Reverse of the above: a short brand from a sender domain ("Redwood") against its tracked
+    # brand form ("Redwood Software"). Only a tracked name that extends the candidate by descriptor
+    # words qualifies, and only when exactly one does — the whole-word prefix keeps "Meta" away
+    # from "Metabase", and two possible extensions mean the short brand is genuinely ambiguous.
+    if cand_words:
+        extended: Dict[str, str] = {}
+        for k in known:
+            k_words = [w.lower().strip(".") for w in _words(_strip_legal_suffix(k))]
+            if len(k_words) <= len(cand_words) or k_words[: len(cand_words)] != cand_words:
+                continue
+            tail = k_words[len(cand_words):]
+            if tail and all(w in _DESCRIPTOR_SUFFIX_WORDS for w in tail):
+                extended.setdefault(_norm_key(k), k)
+        if len(extended) == 1:
+            return next(iter(extended.values()))
 
     stripped = _strip_legal_suffix(candidate)
     stripped_key = _norm_key(stripped)

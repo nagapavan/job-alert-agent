@@ -90,6 +90,58 @@ class Company(Base):
 
     # Relationships
     jobs = relationship("Job", back_populates="company", cascade="all, delete-orphan")
+    # Former brands/domains. Stored in their own indexed table so a single alias resolves in one
+    # equality lookup; exposed here so the company detail can list and edit them.
+    aliases = relationship("CompanyAlias", back_populates="company", cascade="all, delete-orphan")
+    # Fetch endpoints (domains / ATS tenants / verified senders). Separate from aliases.
+    channels = relationship("CompanyChannel", back_populates="company", cascade="all, delete-orphan")
+
+
+class CompanyAlias(Base):
+    """Former brand / domain of a tracked employer ("Pure Storage" -> "Everpure").
+
+    A rebrand leaves old mail, old sender domains and old subject names pointing at a name the
+    tracker no longer uses. Aliases resolve them without minting a second company row.
+    """
+
+    __tablename__ = "company_aliases"
+
+    id = Column(Integer, primary_key=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Normalised: name aliases use the punctuation/space-insensitive key, domains use the apex.
+    alias = Column(String(255), unique=True, nullable=False, index=True)
+    kind = Column(String(16), default="name")  # name | domain
+    source = Column(String(32), default="formerly")  # formerly | manual
+    created_at = Column(DateTime, default=utc_now)
+
+    company = relationship("Company", back_populates="aliases")
+
+
+class CompanyChannel(Base):
+    """A known communication endpoint for an employer (not an identity alias).
+
+    Channels widen the mail fetch: a former domain, an ATS tenant address, or a verified agency
+    domain. Kept separate from ``CompanyAlias`` — that table answers "which company is this
+    string", this one answers "where can this company's mail arrive from".
+    """
+
+    __tablename__ = "company_channels"
+
+    id = Column(Integer, primary_key=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = Column(String(24), nullable=False)  # domain | ats_tenant | sender_domain | label
+    value = Column(String(320), nullable=False)  # apex domain / tenant@ats / full sender / label
+    source = Column(String(16), default="learned")  # learned | manual
+    # Learned sender domains start unverified and never widen the query until confirmed.
+    verified = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=utc_now)
+
+    company = relationship("Company", back_populates="channels")
+
+    __table_args__ = (
+        UniqueConstraint("kind", "value", name="uq_company_channel_kind_value"),
+    )
+
 
 class Resume(Base):
     __tablename__ = "resumes"

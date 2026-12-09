@@ -194,6 +194,8 @@ from backend.database import (
     DEFAULT_EXCLUDED_COMPANIES,
     ApplicationEvent,
     Company,
+    CompanyAlias,
+    CompanyChannel,
     DismissedJobPattern,
     Job,
     OperationLog,
@@ -277,11 +279,16 @@ from backend.scraper import (
     probe_smartrecruiters_job_active,
     _is_ats_or_freemail_domain,
     _is_freemail_domain,
+    _registrable_domain,
     looks_like_role,
 )
 from backend.requisition import extract_requisition_id
+from backend.role_matcher import match_role, normalize_role
 from backend.task_engine import CancellationToken, task_engine
 from backend.title_parser import (
+    _DESCRIPTOR_SUFFIX_WORDS,
+    _strip_legal_suffix,
+    _words,
     resolve_company_name,
     safe_company_name as _safe_company_name,
 )
@@ -753,6 +760,23 @@ class CompanyUpdate(BaseModel):
     talking_points: Optional[str] = None
 
 
+class CompanyAliasOut(BaseModel):
+    alias: str
+    kind: Optional[str] = None
+    source: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CompanyChannelOut(BaseModel):
+    kind: str
+    value: str
+    source: Optional[str] = None
+    verified: bool = False
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class CompanyOut(BaseModel):
     id: int
     name: str
@@ -768,6 +792,15 @@ class CompanyOut(BaseModel):
     created_at: Optional[datetime.datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class CompanyDetailOut(CompanyOut):
+    # Former brands/domains shown with the company. Kept off the list response so the companies
+    # list does not lazy-load an alias collection per row.
+    aliases: List[CompanyAliasOut] = []
+    # Fetch channels (domains / ATS tenants / verified senders), separate from aliases.
+    channels: List[CompanyChannelOut] = []
+
 
 
 JOB_STATUSES = [
@@ -1707,7 +1740,7 @@ async def import_companies_file(
     }
 
 
-@app.get("/api/companies/{company_id}", response_model=CompanyOut)
+@app.get("/api/companies/{company_id}", response_model=CompanyDetailOut)
 def get_company(company_id: int, db: Session = Depends(get_db)):
     """Retrieves a single company's details."""
     company = db.query(Company).filter(Company.id == company_id).first()
@@ -1716,7 +1749,7 @@ def get_company(company_id: int, db: Session = Depends(get_db)):
     return company
 
 
-@app.put("/api/companies/{company_id}", response_model=CompanyOut)
+@app.put("/api/companies/{company_id}", response_model=CompanyDetailOut)
 def update_company(
     company_id: int, payload: CompanyUpdate, db: Session = Depends(get_db)
 ):
@@ -4635,7 +4668,10 @@ _TITLE_NOISE_TOKENS = {"the", "and", "for", "with", "role", "position", "opening
 
 # Attribution keys strong enough to *create* an application from a scheduling mail. A title
 # guess must never do that (2026-11-16: someone else's invite turned a Shortlisted row Applied).
-_STRONG_MATCH_SOURCES = ("requisition", "thread", "exact_title", "auto_created", "manual_attach")
+_STRONG_MATCH_SOURCES = (
+    "requisition", "thread", "exact_title", "auto_created", "manual_attach",
+    "sole_live_application",
+)
 
 # A role made only of these says nothing about WHICH application the mail is about. A generic
 # "Software Engineer" is a subset of every sibling engineering title, so it used to win the
@@ -4726,6 +4762,210 @@ def _company_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (value or "").lower())
 
 
+def _company_alias_lookup(db, name: str = "", domain: str = "") -> str:
+    """Canonical company name for a former brand or former domain, or empty."""
+    if name:
+        row = (
+            db.query(CompanyAlias)
+            .filter(CompanyAlias.alias == _company_key(name))
+            .first()
+        )
+        if row is not None and row.company is not None:
+            return row.company.name
+    if domain:
+        apex = _registrable_domain(domain)
+        row = (
+            db.query(CompanyAlias)
+            .filter(CompanyAlias.alias == apex)
+            .first()
+        )
+        if row is not None and row.company is not None:
+            return row.company.name
+    return ""
+
+
+def _add_company_alias(db, company, value: str, kind: str):
+    """Records one alias unless another company already owns it (ambiguity is never stolen)."""
+    alias = _registrable_domain(value) if kind == "domain" else _company_key(value)
+    if not alias or len(alias) < 3:
+        return None
+    existing = db.query(CompanyAlias).filter(CompanyAlias.alias == alias).first()
+    if existing is not None:
+        return existing if existing.company_id == company.id else None
+    row = CompanyAlias(company_id=company.id, alias=alias, kind=kind, source="formerly")
+    db.add(row)
+    db.flush()
+    return row
+
+
+_FORMERLY_RE = re.compile(
+    r"([A-Z][\w&.'’\- ]{1,60}?)\s*\(\s*formerly\s+([^)]{2,60})\)", re.I
+)
+
+
+def _learn_company_aliases(db, ev, canonical_name: str) -> None:
+    """Learns "X (formerly Y)" from a mail so later mail using only Y still resolves to X.
+
+    The name alias is recorded from the parenthetical; the sender's former domain is recorded
+    only when its brand matches the former (or current) name, so a relay domain is never aliased.
+    """
+    if not canonical_name:
+        return
+    company = db.query(Company).filter(Company.name.ilike(canonical_name)).first()
+    if company is None:
+        return
+    text = f"{ev.get('subject', '')} {ev.get('body', '')} {ev.get('snippet', '')}"
+    match = _FORMERLY_RE.search(text)
+    if match is None:
+        return
+    former = match.group(2).strip(" .,;")
+    _add_company_alias(db, company, former, "name")
+    domain = (ev.get("domain") or "").strip().lower()
+    if domain and not _is_ats_or_freemail_domain(domain):
+        brand = _registrable_domain(domain).split(".")[0]
+        if _company_key(brand) in {_company_key(former), _company_key(canonical_name)}:
+            _add_company_alias(db, company, domain, "domain")
+
+
+_TENANT_ATS_DOMAINS = {
+    "myworkday.com", "myworkdayjobs.com", "greenhouse.io", "greenhouse-mail.io", "lever.co",
+    "ashbyhq.com", "smartrecruiters.com", "workable.com", "icims.com", "taleo.net",
+    "successfactors.com", "cloud.oracle.com",
+}
+
+# Local parts that identify a mailbox, not an employer tenant inside a shared ATS.
+_GENERIC_SENDER_LOCALS = {
+    "no-reply", "noreply", "donotreply", "do-not-reply", "jobs", "job", "careers", "career",
+    "talent", "recruiting", "recruitment", "hr", "notifications", "notification", "mail",
+    "team", "info", "hello", "support", "admin", "automated", "system",
+}
+
+
+def _sender_local_part(sender: str) -> str:
+    match = re.search(r"@([^\s>]+)", sender or "")
+    if not match:
+        return ""
+    head = (sender or "").split("@", 1)[0].split("<")[-1].strip().lower()
+    return head.split("+")[0].strip()
+
+
+def _channel_value(kind: str, value: str) -> str:
+    raw = (value or "").strip().lower()
+    if kind in ("domain", "sender_domain"):
+        return _registrable_domain(raw)
+    if kind == "ats_tenant":
+        return raw
+    return raw
+
+
+def _add_company_channel(db, company, value: str, kind: str, source: str = "learned",
+                         verified: bool = False):
+    """Records one channel unless another company already owns that exact (kind, value)."""
+    normalised = _channel_value(kind, value)
+    if not normalised or len(normalised) < 3:
+        return None
+    existing = (
+        db.query(CompanyChannel)
+        .filter(CompanyChannel.kind == kind, CompanyChannel.value == normalised)
+        .first()
+    )
+    if existing is not None:
+        if existing.company_id == company.id and verified and not existing.verified:
+            existing.verified = True
+        return existing if existing.company_id == company.id else None
+    row = CompanyChannel(
+        company_id=company.id, kind=kind, value=normalised, source=source, verified=verified
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _learn_company_channels(db, ev, canonical_name: str) -> None:
+    """Records fetch channels from mail already attributed to ``canonical_name``.
+
+    Employer domains and ATS tenants are usable immediately; a third-party/agency sender domain
+    is recorded unverified and never widens the query until confirmed.
+    """
+    company = db.query(Company).filter(Company.name.ilike(canonical_name)).first()
+    if company is None:
+        return
+    sender = ev.get("sender") or ""
+    domain = (ev.get("domain") or "").strip().lower()
+    if not domain:
+        match = re.search(r"@([^\s>]+)", sender)
+        domain = match.group(1).strip().lower() if match else ""
+    if not domain:
+        return
+    apex = _registrable_domain(domain)
+    if _is_freemail_domain(apex):
+        return
+    if _is_ats_or_freemail_domain(apex):
+        # Only tenant-bearing ATS platforms name an employer; notification vendors (scheduling,
+        # assessment) are shared and must never become a per-company channel.
+        if apex not in _TENANT_ATS_DOMAINS:
+            return
+        local = _sender_local_part(sender)
+        if local and local not in _GENERIC_SENDER_LOCALS:
+            _add_company_channel(
+                db, company, f"{local}@{apex}", "ats_tenant", verified=True
+            )
+        return
+
+    # The sender's own domain is the employer when it matches the company's domain/alias/brand.
+    own = False
+    if (company.domain or "").strip() and _registrable_domain(company.domain) == apex:
+        own = True
+    elif _company_alias_lookup(db, domain=apex) == company.name:
+        own = True
+    else:
+        brand = apex.split(".")[0]
+        if _company_key(brand) in {_company_key(company.name), _company_key(company.domain or "")}:
+            own = True
+    _add_company_channel(
+        db, company, apex, "domain" if own else "sender_domain", verified=own
+    )
+
+
+def _channel_company_lookup(db, domain: str = "", sender: str = "") -> str:
+    """Canonical company for a known sender channel (domain or ATS tenant), or empty.
+
+    More than one company claiming the same sender is an ambiguity, never a silent winner.
+    """
+    apex = _registrable_domain(domain) if domain else ""
+    if not apex:
+        return ""
+
+    def _one(rows) -> str:
+        names = {row.company.name for row in rows if row.company is not None}
+        return next(iter(names)) if len(names) == 1 else ""
+
+    direct = (
+        db.query(CompanyChannel)
+        .filter(
+            CompanyChannel.kind.in_(("domain", "sender_domain")),
+            CompanyChannel.value == apex,
+        )
+        .all()
+    )
+    found = _one(direct)
+    if found or direct:
+        return found
+    if apex in _TENANT_ATS_DOMAINS:
+        local = _sender_local_part(sender)
+        if local:
+            tenants = (
+                db.query(CompanyChannel)
+                .filter(
+                    CompanyChannel.kind == "ats_tenant",
+                    CompanyChannel.value == f"{local}@{apex}",
+                )
+                .all()
+            )
+            return _one(tenants)
+    return ""
+
+
 def _resolve_company_for_event(db, comp_name: str, ev) -> str:
     """Maps an extracted employer/agency label onto a tracked company name.
 
@@ -4738,14 +4978,68 @@ def _resolve_company_for_event(db, comp_name: str, ev) -> str:
     if not wanted:
         return wanted
     exact = db.query(Company).filter(Company.name.ilike(wanted)).first()
+    if exact is not None and (exact.domain or "").strip():
+        # A domain-bearing exact match is a real, independently tracked employer.
+        return exact.name
+    companies = db.query(Company).all()
+    # A short brand from the sender domain ("Redwood") vs its tracked form ("Redwood Software"):
+    # extend it by descriptor words only, and only when exactly one tracked name qualifies. This
+    # runs before an exact match when that match is a domain-less row — the shape left behind by
+    # a direct mail that minted its own employer. The full resolver is deliberately not used here:
+    # it would also collapse a longer label onto a shorter tracked brand ("Google DeepMind" ->
+    # "Google"), which is a different employer.
+    wanted_words = [w.lower().strip(".") for w in _words(_strip_legal_suffix(wanted))]
+    if wanted_words:
+        extensions: Dict[str, str] = {}
+        for company in companies:
+            name = (company.name or "").strip()
+            if not name:
+                continue
+            name_words = [w.lower().strip(".") for w in _words(_strip_legal_suffix(name))]
+            if len(name_words) <= len(wanted_words) or name_words[: len(wanted_words)] != wanted_words:
+                continue
+            tail = name_words[len(wanted_words):]
+            if tail and all(w in _DESCRIPTOR_SUFFIX_WORDS for w in tail):
+                extensions.setdefault(_company_key(name), name)
+        if len(extensions) == 1:
+            return next(iter(extensions.values()))
     if exact:
         return exact.name
     key = _company_key(wanted)
-    companies = db.query(Company).all()
     for company in companies:
         if _company_key(company.name) == key:
             return company.name
-    haystack = f"{ev.get('subject', '')} {ev.get('snippet', '')}"
+    # A former brand ("Pure Storage") resolves to the tracked current name ("Everpure").
+    alias = _company_alias_lookup(db, name=wanted)
+    if alias:
+        return alias
+    # The sender domain is the strongest identity signal: a mail from the employer's own domain
+    # belongs to the tracked company that owns that domain, whatever the local part called it.
+    domain = (ev.get("domain") or "").strip().lower()
+    if domain:
+        # A known sender channel (employer domain or ATS tenant) identifies the company even when
+        # the parsed name is a generic mailbox label.
+        channel = _channel_company_lookup(db, domain=domain, sender=ev.get("sender", ""))
+        if channel:
+            return channel
+    if domain and not _is_ats_or_freemail_domain(domain):
+        alias = _company_alias_lookup(db, domain=domain)
+        if alias:
+            return alias
+        apex = _registrable_domain(domain)
+        domain_hits = [
+            c for c in companies if c.domain and _registrable_domain(c.domain) == apex
+        ]
+        if len(domain_hits) == 1:
+            return domain_hits[0].name
+    haystack = (
+        f"{ev.get('subject', '')} {ev.get('snippet', '')} {ev.get('body', '')}"
+    )
+    # The sender's own address (and any link to the employer's domain) must not count as "the
+    # mail names this employer": a body signature ending in "@purestorage.com" would otherwise
+    # keep the sender-domain label and never resolve to the tracked company ("Everpure").
+    haystack = re.sub(r"\S+@\S+", " ", haystack)
+    haystack = re.sub(r"https?://\S+", " ", haystack)
     # The extracted name is already the employer when the mail itself names it; the fallback is
     # only for labels that came from the sender domain (a rebrand) and never appear in the text.
     if re.search(rf"\b{re.escape(wanted)}\b", haystack, re.I):
@@ -4798,6 +5092,7 @@ def _match_job_for_email_event(
     requisition_id = (requisition_id or "").strip()
     thread_id = (thread_id or "").strip()
     role_tokens = _title_tokens(role)
+    role_norm, _role_requisition = normalize_role(role)
 
     companies = []
     if domain:
@@ -4879,6 +5174,10 @@ def _match_job_for_email_event(
         title_tokens = _title_tokens(job.title)
         if not role_tokens or not title_tokens:
             return 4
+        # Years suffixes and non-noise parentheticals ("(8-13 yrs)", requisition numbers) make a
+        # literal comparison miss the same title; the normalised form catches it first.
+        if role_norm and normalize_role(job.title or "")[0] == role_norm:
+            return 1
         if title_tokens == role_tokens:
             return 1
         # A role that is nothing but role nouns ("Software Engineer") is a subset of every
@@ -4950,11 +5249,23 @@ def _ensure_tracked_job_for_email_event(db, ev):
         # A mangled subject fragment is not an employer; stage it for the operator instead of
         # minting a company like "GitLab was submitted".
         return None
-    comp_name = resolve_company_name(comp_name, known_company_names(db)) or comp_name
-    comp, _company_created = find_or_create_company(db, comp_name)
+    # Resolve through the same identity path the sync uses, so a mail accepted from the review
+    # queue lands on the tracked employer even when its staged label was a short brand.
+    comp_name = _resolve_company_for_event(db, comp_name, ev)
+    sender_domain = (ev.get("domain") or "").strip().lower()
+    employer_domain = (
+        sender_domain
+        if sender_domain and not _is_ats_or_freemail_domain(sender_domain)
+        else None
+    )
+    comp, _company_created = find_or_create_company(db, comp_name, employer_domain)
     if comp is None:
         # The employer is on the blocklist; never re-create it through mail either.
         return None
+    if employer_domain and not (comp.domain or "").strip():
+        # Remember the employer's own domain so the next mail from it matches by domain, not by
+        # whatever brand the subject happened to use.
+        comp.domain = employer_domain
     requisition_id, _req_source = extract_requisition_id(
         ev.get("subject") or "", ev.get("snippet") or ""
     )
@@ -4965,11 +5276,35 @@ def _ensure_tracked_job_for_email_event(db, ev):
         .all()
     )
     # Cross-source duplicates: the same application reaches the tracker from a job board and a
-    # TA/HR reply with different word order or punctuation. Compare normalised title tokens, not
-    # the literal string, so the reply attaches to the existing row.
-    exists = [j for j in siblings if wanted_tokens and _title_tokens(j.title) == wanted_tokens]
+    # TA/HR reply with different word order, punctuation, a years suffix or a parenthetical.
+    # The role matcher normalises both sides; an ambiguous result is not a winner.
+    role_match = match_role(role, [j for j in siblings if j.status not in ("Rejected", "Not Interested")])
+    exists = []
+    if role_match.job is not None and role_match.score >= 0.5:
+        exists = [role_match.job]
+    if not exists:
+        exists = [j for j in siblings if wanted_tokens and _title_tokens(j.title) == wanted_tokens]
     if not exists:
         exists = [j for j in siblings if (j.title or "").strip().lower() == role.strip().lower()]
+    if not exists and role.strip().lower() == "open role":
+        # The mail named no title, so it cannot prove which requisition it belongs to. When the
+        # employer has exactly one application still in play, that is the application it is about;
+        # more than one means a new row would be a guess (and a duplicate), so let the operator
+        # attach it instead.
+        live = [j for j in siblings if _is_live_application(j)]
+        if len(live) == 1:
+            exists = live
+        elif len(live) > 1:
+            return None
+    elif role_match.ambiguous and role.strip().lower() != "open role":
+        # Two siblings fit the role equally. Prefer the single live application among them (a
+        # discovery row and its real application share a title); otherwise a third row would be
+        # a guess and a duplicate, so the caller must attach it explicitly.
+        live_tied = [j for j in role_match.candidates if _is_live_application(j)]
+        if len(live_tied) == 1:
+            exists = live_tied
+        else:
+            return None
     if exists:
         # The same title can exist twice (a discovery row and the real application): attach to the
         # application the operator has actually recorded, not the oldest row.
@@ -5007,14 +5342,16 @@ def _email_has_application_cue(ev) -> bool:
     from recruiter cold outreach or generic notifications that share a confidence boost but
     must never auto-create a tracked job.
     """
-    text = f"{ev.get('subject', '')} {ev.get('snippet', '')}".lower()
+    text = _email_text(ev)
     cues = (
         "your application", "application received", "you applied", "your job application",
         "application confirmation", "application successful", "application confirmed",
         "thank you for applying", "thanks for applying",
         "applying", "applied for", "interview", "interview confirmation", "phone screen",
         "recruiter screen", "assessment", "offer", "offer letter", "next steps",
-        "not moving forward", "regret", "was viewed", "screening", "scheduling",
+        "not moving forward", "not be moving forward", "other candidates", "not selected",
+        "no longer under consideration", "candidacy", "regret", "was viewed", "screening",
+        "scheduling", "keep you in mind", "wish you all the best", "thank you for meeting",
         "availability", "code challenge", "technical screen",
         # Scheduling mail often never says "application": it asks to confirm a screen or pick
         # a slot. Without these it was classified as an interview and then silently dropped
@@ -5050,7 +5387,9 @@ _EMAIL_INTERVIEW_SCHEDULING_CUES = (
 
 
 def _email_text(ev) -> str:
-    return f"{ev.get('subject', '')} {ev.get('snippet', '')}".lower()
+    return (
+        f"{ev.get('subject', '')} {ev.get('snippet', '')} {ev.get('body', '')}"
+    ).lower()
 
 
 def _email_reports_posting_closure(ev) -> bool:
@@ -5139,6 +5478,11 @@ def _stage_email_application(db, ev) -> bool:
     domain = (ev.get("domain") or "").strip()
     if domain and _is_freemail_domain(domain):
         return False
+    # A relay domain (linkedin.com, myworkday.com, …) is not the employer. Storing it breaks
+    # domain-based suppression and matching: ignoring one relayed card would suppress the relay.
+    employer_domain = (
+        domain if domain and not _is_ats_or_freemail_domain(domain) else ""
+    )
     if not _email_has_application_cue(ev):
         return False
     if _email_is_suppressed(db, ev):
@@ -5153,6 +5497,10 @@ def _stage_email_application(db, ev) -> bool:
                 setattr(row, key, ev[key])
         if ev.get("snippet"):
             row.snippet = (ev["snippet"] or "")[:SNIPPET_CHARS]
+        if employer_domain:
+            row.domain = employer_domain
+        elif (row.domain or "").strip() and _is_ats_or_freemail_domain(row.domain):
+            row.domain = ""
         return True
 
     def _same_pair(row) -> bool:
@@ -5161,11 +5509,32 @@ def _stage_email_application(db, ev) -> bool:
             and (row.role or "").strip().lower() == role.lower()
         )
 
+    # Message identity is the stable key: the same mail re-read at a newer classifier version must
+    # bump its own card, even if the role now parses differently. Without this, a corrected role
+    # would look like a new (company, role) pair and a second card would appear.
+    message_id = (ev.get("message_id") or "").strip()
+    if message_id:
+        staged = (
+            db.query(PendingEmailApplication)
+            .filter(PendingEmailApplication.message_id == message_id)
+            .first()
+        )
+        if staged is not None:
+            # Same message re-read: adopt the newer parse, but never regress a resolved role to
+            # the placeholder when the new pass failed to extract one.
+            if role.strip().lower() != "open role" or (staged.role or "").strip().lower() == "open role":
+                staged.role = role
+            return _bump(staged)
+
     # The session runs with autoflush off, so a row staged earlier in this same run is not
     # query-visible. Without this check two mails for one pair in one pass both insert and the
     # UNIQUE key aborts the whole run at commit (seen live 2026-11-26).
     for staged in db.new:
-        if isinstance(staged, PendingEmailApplication) and _same_pair(staged):
+        if not isinstance(staged, PendingEmailApplication):
+            continue
+        if message_id and (staged.message_id or "").strip() == message_id:
+            return _bump(staged)
+        if _same_pair(staged):
             return _bump(staged)
 
     # The unique key is (company, role) whatever the state, so an already-triaged row must be
@@ -5185,7 +5554,7 @@ def _stage_email_application(db, ev) -> bool:
             db.add(
                 PendingEmailApplication(
                     company=comp,
-                    domain=(ev.get("domain") or "").strip(),
+                    domain=employer_domain,
                     role=role,
                     event_type=ev.get("event_type") or "application_received",
                     confidence=float(ev.get("confidence", 0.0) or 0.0),
@@ -5524,6 +5893,10 @@ def _apply_email_events_to_db(
             logger.info("Gmail employer '%s' resolved to tracked company '%s'.", comp_name, resolved_company)
             comp_name = resolved_company
             ev["company"] = resolved_company
+        if resolved_company:
+            # "Everpure (formerly Pure Storage)" teaches the alias so later mail that only says
+            # "Pure Storage" still lands on Everpure.
+            _learn_company_aliases(db, ev, resolved_company)
         matched_job = None
         match_info: Dict[str, Any] = {}
         target_job_id = ev.get("target_job_id")
@@ -5567,10 +5940,36 @@ def _apply_email_events_to_db(
                     comp_name,
                 )
                 continue
+            # A decision mail whose role does not match any tracked title, at an employer with a
+            # single application still in play, is about that application. This is the common
+            # "thank you for meeting with us" rejection for a role tracked under another title.
+            if (
+                match_info.get("matched_by") == "no_title_evidence"
+                and ev_type == "rejection"
+                and (role or "").strip().lower() not in ("", "open role")
+                and match_info.get("candidates")
+            ):
+                ids = [c["job_id"] for c in match_info["candidates"] if c.get("job_id")]
+                live = [
+                    j for j in db.query(Job).filter(Job.id.in_(ids)).all()
+                    if _is_live_application(j)
+                ]
+                if len(live) == 1:
+                    matched_job = live[0]
+                    match_info = {
+                        "matched_by": "sole_live_application",
+                        "ambiguous": False,
+                        "candidates": [_candidate_brief(live[0])],
+                    }
+                    logger.info(
+                        "Gmail decision mail attached to the employer's only live application "
+                        "(job %s).",
+                        live[0].id,
+                    )
             # The company already has tracked applications, but none of them shares a usable
             # title with the mail: auto-creating another row here is how a generic role minted a
             # phantom application beside the real one. Stage it and let the operator choose.
-            if match_info.get("matched_by") == "no_title_evidence" and match_info.get("candidates"):
+            if not matched_job and match_info.get("matched_by") == "no_title_evidence" and match_info.get("candidates"):
                 if _stage_email_application(db, ev):
                     weak_staged += 1
                 logger.info(
@@ -5579,17 +5978,23 @@ def _apply_email_events_to_db(
                     comp_name,
                 )
                 continue
-            # Capture applications/outcomes for roles never discovered by a scan — but ONLY
-            # for the unambiguous case (issue #76). Otherwise stage it for the operator so a
-            # real application is never silently dropped or auto-created as a phantom job.
-            if _email_auto_create_eligible(ev):
-                matched_job = _ensure_tracked_job_for_email_event(db, ev)
-            else:
-                _stage_email_application(db, ev)
-                continue
             if not matched_job:
-                continue
-            match_info = {"matched_by": "auto_created", "ambiguous": False}
+                # Capture applications/outcomes for roles never discovered by a scan — but ONLY
+                # for the unambiguous case (issue #76). Otherwise stage it for the operator so a
+                # real application is never silently dropped or auto-created as a phantom job.
+                if _email_auto_create_eligible(ev):
+                    matched_job = _ensure_tracked_job_for_email_event(db, ev)
+                else:
+                    _stage_email_application(db, ev)
+                    continue
+                if not matched_job:
+                    continue
+                match_info = {"matched_by": "auto_created", "ambiguous": False}
+
+        if match_info.get("matched_by") in _STRONG_MATCH_SOURCES:
+            # Learn fetch channels only from mail we were confident about; a guess must not
+            # teach the query to fetch a different employer's mail.
+            _learn_company_channels(db, ev, comp_name)
 
         new_status = None
         previous_status = matched_job.status
@@ -6143,6 +6548,22 @@ def accept_pending_email_application(
     if job is None:
         job = _ensure_tracked_job_for_email_event(db, ev)
     if not job:
+        resolved = _resolve_company_for_event(db, pending.company, ev)
+        comp = db.query(Company).filter(Company.name.ilike(resolved)).first()
+        if comp is not None and (pending.role or "").strip().lower() in ("", "open role"):
+            live = [
+                j
+                for j in db.query(Job).filter(Job.company_id == comp.id).all()
+                if _is_live_application(j)
+            ]
+            if len(live) > 1:
+                return {
+                    "ok": False,
+                    "detail": (
+                        f"{resolved} has several live applications; attach this mail to the "
+                        "one it belongs to."
+                    ),
+                }
         return {"ok": False, "detail": "Could not create a tracked job."}
     # Tracking an application is not just "make a row": the email's outcome (interview, rejection,
     # offer) has to land on the application as evidence, otherwise the dossier says nothing.

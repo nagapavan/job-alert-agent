@@ -1751,18 +1751,22 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
 
     # "Thanks for applying to <Role> at <Company>" and "We've received your application for the
     # <Role> Position" name the role in prose; the generic regex below would collapse both to a
-    # role noun ("Software Engineer") and lose the specialisation.
-    for pattern in (
-        r".*(?:applying|applied)\s+(?:to|for)\s+(?:the\s+)?(.+?)\s+at\s+",
-        r".*(?:application|applied)\s+for\s+(?:the\s+)?(.{3,120}?)\s+(?:position|role|opening)\b",
-    ):
-        # Greedy prefix: "Thanks for applying to Lyric! - Hi X! Thanks for applying to <Role> at
-        # Lyric" repeats the phrase, and only the last occurrence names the role.
-        match = re.search(pattern, subject or "", re.I)
-        if match:
-            title = match.group(1).strip(" .,-–—")
-            if 3 <= len(title) <= 110 and looks_like_role(title):
-                return title
+    # role noun ("Software Engineer") and lose the specialisation. The body carries the same
+    # phrasing on decision mail ("…your candidacy for the <Role> position"), so scan both.
+    for source in (subject, snippet):
+        for pattern in (
+            r".*(?:applying|applied)\s+(?:to|for)\s+(?:the\s+)?(.+?)\s+at\s+",
+            r".*(?:application|applied|candidacy)\s+for\s+(?:the\s+)?(.{3,120}?)\s+"
+            r"(?:position|role|opening)\b",
+            r".*\bfor\s+the\s+(.{3,120}?)\s+(?:position|role|opening)\b",
+        ):
+            # Greedy prefix: "Thanks for applying to Lyric! - Hi X! Thanks for applying to <Role>
+            # at Lyric" repeats the phrase, and only the last occurrence names the role.
+            match = re.search(pattern, source or "", re.I)
+            if match:
+                title = match.group(1).strip(" .,-–—")
+                if 3 <= len(title) <= 110 and looks_like_role(title):
+                    return title
 
     _dash_company, dash_role = _typed_dash_segments(subject)
     if dash_role and looks_like_role(dash_role):

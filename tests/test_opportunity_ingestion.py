@@ -135,6 +135,26 @@ def test_fetch_message_body_is_bounded():
     assert len(fetch_message_body(svc, "m1", max_chars=500)) <= 500
 
 
+def test_fetch_message_body_reads_a_calendar_only_invite():
+    """An invite whose content is text/calendar must still yield SUMMARY/DESCRIPTION text."""
+    from backend.gmail_client import fetch_message_body
+
+    ics = (
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
+        "SUMMARY:Globex - Technical Round 2 - Senior Backend Engineer\r\n"
+        "DESCRIPTION:Interview with the Globex hiring team for the Senior Backend Engineer role\r\n"
+        "LOCATION:Video call\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR"
+    )
+    svc = MagicMock()
+    svc.users().messages().get.return_value.execute.return_value = {
+        "payload": {"mimeType": "text/calendar", "body": {"data": _b64(ics)}},
+    }
+    body = fetch_message_body(svc, "m1")
+    assert "Technical Round 2" in body
+    assert "Senior Backend Engineer" in body
+
+
 # -------------------------------------------------------------
 # D. Agency + employer identity on ingestion (issue #82 C)
 # -------------------------------------------------------------

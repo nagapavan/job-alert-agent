@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.config import API_KEY
-from backend.database import get_db, Company, Job, Resume, ApplicationEvent, OperationLog
+from backend.database import get_db, Company, CompanyAlias, CompanyChannel, Job, Resume, ApplicationEvent, OperationLog
 from backend.scraper import (
     check_greenhouse_application_status,
     probe_greenhouse_job_active,
@@ -1310,3 +1310,362 @@ def test_a_cross_source_reply_attaches_to_the_existing_application(db_session):
 
     assert job.id == existing.id
     assert db_session.query(Job).filter(Job.company_id == comp.id).count() == 1
+
+
+def test_a_short_brand_mail_lands_on_the_tracked_longer_employer(db_session):
+    """A direct mail labelled "Acme" must not mint a second row beside "Acme Software"."""
+    from backend.main import _ensure_tracked_job_for_email_event
+
+    tracked = Company(name="Acme Software", domain="acmesoftware.test")
+    db_session.add(tracked)
+    db_session.flush()
+    existing = Job(company_id=tracked.id, title="Open Role", status="Interview",
+                   applied_at=datetime.datetime.now(datetime.timezone.utc))
+    db_session.add(existing)
+    db_session.commit()
+
+    job = _ensure_tracked_job_for_email_event(db_session, {
+        "company": "Acme",
+        "role": "Open Role",
+        "subject": "Acme virtual interview",
+        "snippet": "Please confirm the slot.",
+        "domain": "acme.test",
+    })
+    db_session.commit()
+
+    assert job.id == existing.id
+    assert db_session.query(Company).filter(Company.name.ilike("Acme")).count() == 0
+    assert db_session.query(Job).filter(Job.company_id == tracked.id).count() == 1
+
+
+def test_a_domain_less_short_brand_row_does_not_absorb_the_mail(db_session):
+    """A legacy domain-less "Acme" row must not keep a mail that belongs to "Acme Software"."""
+    from backend.main import _resolve_company_for_event
+
+    long = Company(name="Acme Software", domain="acmesoftware.test")
+    short = Company(name="Acme", domain=None)
+    db_session.add_all([long, short])
+    db_session.commit()
+
+    resolved = _resolve_company_for_event(
+        db_session, "Acme", {"subject": "Acme virtual interview", "snippet": "", "domain": "acme.test"}
+    )
+
+    assert resolved == "Acme Software"
+
+
+def test_a_tracked_short_brand_with_its_own_domain_is_kept(db_session):
+    """When the short brand is a real employer with a domain, do not fold it into a longer name."""
+    from backend.main import _resolve_company_for_event
+
+    db_session.add_all([
+        Company(name="Acme", domain="acme.test"),
+        Company(name="Acme Software", domain="acmesoftware.test"),
+    ])
+    db_session.commit()
+
+    resolved = _resolve_company_for_event(
+        db_session, "Acme", {"subject": "Acme virtual interview", "snippet": "", "domain": "acme.test"}
+    )
+
+    assert resolved == "Acme"
+
+
+def test_company_resolution_ignores_the_senders_own_address(db_session):
+    """A signature address must not keep the sender label when the body names a tracked employer."""
+    from backend.main import _resolve_company_for_event
+
+    db_session.add(Company(name="Globex", domain="globex.test"))
+    db_session.commit()
+
+    resolved = _resolve_company_for_event(
+        db_session,
+        "Initech",
+        {
+            "subject": "Update on your application",
+            "snippet": "",
+            "body": "Thanks for meeting with Globex. Regards, ap@initech.test",
+            "domain": "initech.test",
+        },
+    )
+
+    assert resolved == "Globex"
+
+
+def test_a_former_brand_resolves_to_the_tracked_company(db_session):
+    """A mail that only uses the old brand still lands on the current company row."""
+    from backend.main import _resolve_company_for_event
+
+    comp = Company(name="Everpure", domain="everpure.test")
+    db_session.add(comp)
+    db_session.flush()
+    db_session.add(CompanyAlias(company_id=comp.id, alias="purestorage", kind="name"))
+    db_session.commit()
+
+    resolved = _resolve_company_for_event(
+        db_session, "Pure Storage", {"subject": "Update", "snippet": "", "body": "", "domain": ""}
+    )
+    assert resolved == "Everpure"
+
+
+def test_a_former_domain_resolves_to_the_tracked_company(db_session):
+    from backend.main import _resolve_company_for_event
+
+    comp = Company(name="Everpure", domain="everpure.test")
+    db_session.add(comp)
+    db_session.flush()
+    db_session.add(CompanyAlias(company_id=comp.id, alias="purestorage.test", kind="domain"))
+    db_session.commit()
+
+    resolved = _resolve_company_for_event(
+        db_session, "Purestorage",
+        {"subject": "Update", "snippet": "", "body": "", "domain": "purestorage.test"},
+    )
+    assert resolved == "Everpure"
+
+
+def test_formerly_pattern_learns_name_and_domain_aliases(db_session):
+    from backend.main import _learn_company_aliases
+
+    comp = Company(name="Everpure", domain="everpure.test")
+    db_session.add(comp)
+    db_session.commit()
+
+    _learn_company_aliases(
+        db_session,
+        {
+            "subject": "Everpure (formerly Pure Storage): Thank you for meeting with us!",
+            "snippet": "",
+            "body": "",
+            "domain": "purestorage.test",
+        },
+        "Everpure",
+    )
+    db_session.commit()
+
+    aliases = {row.alias: row.kind for row in db_session.query(CompanyAlias).all()}
+    assert aliases.get("purestorage") == "name"
+    assert aliases.get("purestorage.test") == "domain"
+
+
+def test_learns_employer_domain_as_a_verified_channel(db_session):
+    from backend.main import _learn_company_channels
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.commit()
+
+    _learn_company_channels(
+        db_session,
+        {"subject": "Update", "domain": "globex.test", "sender": "jobs@globex.test"},
+        "Globex",
+    )
+    db_session.commit()
+
+    channel = db_session.query(CompanyChannel).one()
+    assert (channel.kind, channel.value, channel.verified) == ("domain", "globex.test", True)
+
+
+def test_learns_ats_tenant_and_skips_shared_vendor(db_session):
+    from backend.main import _learn_company_channels
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.commit()
+
+    _learn_company_channels(
+        db_session,
+        {"subject": "Update", "domain": "myworkday.com", "sender": "globex@myworkday.com"},
+        "Globex",
+    )
+    # A scheduling vendor is shared across clients and must never become a company channel.
+    _learn_company_channels(
+        db_session,
+        {"subject": "Update", "domain": "goodtime.io", "sender": "no-reply@goodtime.io"},
+        "Globex",
+    )
+    db_session.commit()
+
+    channels = {(c.kind, c.value): c.verified for c in db_session.query(CompanyChannel).all()}
+    assert channels == {("ats_tenant", "globex@myworkday.com"): True}
+
+
+def test_learned_agency_domain_stays_unverified(db_session):
+    from backend.main import _learn_company_channels
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.commit()
+
+    _learn_company_channels(
+        db_session,
+        {"subject": "Update", "domain": "agency.test", "sender": "recruiter@agency.test"},
+        "Globex",
+    )
+    db_session.commit()
+
+    channel = db_session.query(CompanyChannel).one()
+    assert (channel.kind, channel.verified) == ("sender_domain", False)
+
+
+def test_a_known_channel_resolves_the_company(db_session):
+    from backend.main import _channel_company_lookup
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.flush()
+    db_session.add_all([
+        CompanyChannel(company_id=comp.id, kind="domain", value="oldglobex.test", verified=True),
+        CompanyChannel(company_id=comp.id, kind="ats_tenant",
+                       value="globex@myworkday.com", verified=True),
+    ])
+    db_session.commit()
+
+    assert _channel_company_lookup(db_session, domain="oldglobex.test") == "Globex"
+    assert _channel_company_lookup(
+        db_session, domain="myworkday.com", sender="globex@myworkday.com"
+    ) == "Globex"
+
+
+def test_only_verified_channels_of_live_applications_expand_the_query(db_session):
+    from backend.gmail_client import _active_company_channel_senders
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.flush()
+    db_session.add_all([
+        CompanyChannel(company_id=comp.id, kind="domain", value="globex.test", verified=True),
+        CompanyChannel(company_id=comp.id, kind="sender_domain",
+                       value="agency.test", verified=False),
+        Job(company_id=comp.id, title="Engineer", status="Interview",
+            applied_at=datetime.datetime.now(datetime.timezone.utc)),
+    ])
+    db_session.commit()
+
+    senders = _active_company_channel_senders(db_session)
+    assert "globex.test" in senders
+    assert "agency.test" not in senders
+
+
+def test_company_detail_exposes_channels(db_session):
+    from backend.main import CompanyDetailOut
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.flush()
+    db_session.add(CompanyChannel(company_id=comp.id, kind="domain",
+                                  value="globex.test", verified=True))
+    db_session.commit()
+
+    out = CompanyDetailOut.model_validate(comp)
+    assert [(c.kind, c.value, c.verified) for c in out.channels] == [
+        ("domain", "globex.test", True)
+    ]
+
+
+def test_two_companies_claiming_one_channel_is_not_guessed(db_session):
+    from backend.main import _channel_company_lookup
+
+    a = Company(name="Globex", domain="globex.test")
+    b = Company(name="Initech", domain="initech.test")
+    db_session.add_all([a, b])
+    db_session.flush()
+    db_session.add_all([
+        CompanyChannel(company_id=a.id, kind="domain", value="shared.test", verified=True),
+        CompanyChannel(company_id=b.id, kind="sender_domain", value="shared.test", verified=False),
+    ])
+    db_session.commit()
+
+    assert _channel_company_lookup(db_session, domain="shared.test") == ""
+
+
+def test_company_resolution_reads_the_fetched_body(db_session):
+    """An agency label must resolve to the tracked employer named only in the body."""
+    from backend.main import _resolve_company_for_event
+
+    db_session.add(Company(name="Globex", domain="globex.test"))
+    db_session.commit()
+
+    resolved = _resolve_company_for_event(
+        db_session,
+        "TalentBridge",
+        {
+            "subject": "Update on your application",
+            "snippet": "",
+            "body": "Thanks for interviewing with Globex. We will be in touch.",
+            "domain": "talentbridge.test",
+        },
+    )
+
+    assert resolved == "Globex"
+
+
+def test_placeholder_role_attaches_to_the_only_live_application(db_session):
+    """A title-less mail cannot name a requisition; one live application is unambiguous."""
+    from backend.main import _ensure_tracked_job_for_email_event
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.flush()
+    applied = Job(company_id=comp.id, title="Principal Software Engineer", status="Applied",
+                  applied_at=datetime.datetime.now(datetime.timezone.utc))
+    discovery = Job(company_id=comp.id, title="Staff Software Engineer", status="To Apply")
+    db_session.add_all([applied, discovery])
+    db_session.commit()
+
+    job = _ensure_tracked_job_for_email_event(db_session, {
+        "company": "Globex",
+        "role": "Open Role",
+        "subject": "Globex interview confirmation",
+        "snippet": "Your interview is confirmed.",
+        "domain": "globex.test",
+    })
+    db_session.commit()
+
+    assert job.id == applied.id
+    assert db_session.query(Job).filter(Job.company_id == comp.id).count() == 2
+
+
+def test_placeholder_role_refuses_to_guess_between_live_applications(db_session):
+    """Two live applications at one employer: a title-less mail must not create a third row."""
+    from backend.main import _ensure_tracked_job_for_email_event
+
+    comp = Company(name="Initech", domain="initech.test")
+    db_session.add(comp)
+    db_session.flush()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db_session.add_all([
+        Job(company_id=comp.id, title="Staff Software Engineer", status="Applied", applied_at=now),
+        Job(company_id=comp.id, title="Principal Engineer", status="Interview", applied_at=now),
+    ])
+    db_session.commit()
+
+    job = _ensure_tracked_job_for_email_event(db_session, {
+        "company": "Initech",
+        "role": "Open Role",
+        "subject": "Initech interview confirmation",
+        "snippet": "Your interview is confirmed.",
+        "domain": "initech.test",
+    })
+    db_session.commit()
+
+    assert job is None
+    assert db_session.query(Job).filter(Job.company_id == comp.id).count() == 2
+
+
+def test_email_created_company_remembers_the_employer_domain(db_session):
+    """The sender domain is stored so the next mail from that employer matches by domain."""
+    from backend.main import _ensure_tracked_job_for_email_event
+
+    job = _ensure_tracked_job_for_email_event(db_session, {
+        "company": "Umbrella",
+        "role": "Platform Engineer",
+        "subject": "Umbrella application received",
+        "snippet": "Thanks for applying.",
+        "domain": "umbrella.test",
+    })
+    db_session.commit()
+
+    assert job is not None
+    comp = db_session.query(Company).filter(Company.name == "Umbrella").one()
+    assert comp.domain == "umbrella.test"
