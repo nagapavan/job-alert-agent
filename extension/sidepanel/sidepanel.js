@@ -279,17 +279,43 @@ document.addEventListener("DOMContentLoaded", async () => {
       .filter((r) => r && r.meta);
     if (!frames.length) return null;
 
-    const bestMeta = frames.reduce((a, b) =>
+    // A frame whose "description" is inline script/style source is not the posting. Each frame
+    // has its own extractor result, so one bad frame (an ads/analytics wrapper, say) must not
+    // outrank the frame that actually rendered the job description just by being longer.
+    const looksLikeCode = (t) =>
+      typeof window.__jobAgentLooksLikeCode === "function" && !!window.__jobAgentLooksLikeCode(t);
+    const postings = frames.filter((f) => !looksLikeCode(f.meta.description));
+    const candidates = postings.length ? postings : frames;
+    const bestMeta = candidates.reduce((a, b) =>
       (b.meta.description || "").length > (a.meta.description || "").length ? b : a
     ).meta;
+    if (looksLikeCode(bestMeta.description)) bestMeta.description = "";
 
     const telemetryFrames = frames
       .filter((f) => f.telemetry)
       .sort((a, b) => (b.telemetry.total_fields || 0) - (a.telemetry.total_fields || 0));
 
+    // One-line per-frame summary, surfaced only when nothing readable was found: without it a
+    // failed scan is indistinguishable from "the page has no job text" and every diagnosis is
+    // a guess about which frame won.
+    const frameReport = frames.map((f) => {
+      const meta = f.meta || {};
+      let host = "";
+      try {
+        host = new URL(meta.url || "").hostname;
+      } catch (e) {
+        host = "";
+      }
+      const len = (meta.description || "").length;
+      return `${host || "?"} [${meta.atsType || "?"}] ${len} chars${
+        looksLikeCode(meta.description) ? " (page source, rejected)" : ""
+      }`;
+    });
+
     return {
       data: bestMeta,
-      telemetry: telemetryFrames.length ? telemetryFrames[0].telemetry : null
+      telemetry: telemetryFrames.length ? telemetryFrames[0].telemetry : null,
+      frameReport
     };
   }
 
@@ -495,10 +521,21 @@ document.addEventListener("DOMContentLoaded", async () => {
           scoreCircle.style.borderColor = "#f59e0b";
           scoreCircle.style.color = "#f59e0b";
           scoreLabel.innerText = jobMeta.challenge ? "Verification required" : "Job not detected";
+          const frames = Array.isArray(response && response.frameReport) ? response.frameReport : [];
+          if (frames.length) {
+            console.info("[Job Agent] frames scanned:", frames.join(" | "));
+          }
+          const frameHint = frames.length
+            ? `<div style="margin-top:8px;font-size:11px;opacity:.7;">Frames scanned: ${escapeHtml(
+                frames.join(" · ")
+              )}</div>`
+            : "";
           analysisBox.innerHTML = jobMeta.challenge
             ? "This tab is showing a security/verification page (reCAPTCHA) instead of the job. Complete the check (or open the job in the LinkedIn tab), then click Re-process." +
+              frameHint +
               '<button class="sp-btn-secondary" id="sp-reprocess-match" style="margin-top:10px;">🔄 Re-process match analysis</button>'
             : "No readable job description was found on this page. Open the actual job posting, then click Re-process." +
+              frameHint +
               '<button class="sp-btn-secondary" id="sp-reprocess-match" style="margin-top:10px;">🔄 Re-process match analysis</button>';
           document.getElementById("sp-reprocess-match")?.addEventListener("click", inspectActiveTab);
           return;

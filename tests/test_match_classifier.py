@@ -696,4 +696,4 @@ def test_eligibility_is_evaluated_without_a_location():
             return "title"
 
     with patch("backend.preference_filter.PreferenceFilter.from_db", return_value=_Filter()):
-        assert _check_eligibility(None, "Sales", "", "desc") == (False, "title")
+        assert _check_eligibility(None, "Sales", "", "desc")[:2] == (False, "title")

@@ -230,7 +230,7 @@ from backend.parser import (
     split_candidate_name,
 )
 from backend.scoring_constants import DISMISSAL_SIMILARITY_THRESHOLD
-from backend.text_utils import SNIPPET_CHARS, truncate_preview
+from backend.text_utils import SNIPPET_CHARS, looks_like_page_source, truncate_preview
 from backend.routers.discovery import (  # noqa: F401 - ScrapeResponse re-exported for tests
     ScrapeRequest,
     ScrapeResponse,
@@ -277,6 +277,7 @@ from backend.scraper import (
     probe_greenhouse_job_active,
     probe_lever_job_active,
     probe_smartrecruiters_job_active,
+    _clean_role_candidate,
     _is_ats_or_freemail_domain,
     _is_freemail_domain,
     _registrable_domain,
@@ -1122,6 +1123,10 @@ class MatchAnalyzeResponse(BaseModel):
     over_qualified: bool = False
     eligible: bool = True
     ineligibility_reason: Optional[str] = None
+    ineligibility_detail: Optional[str] = Field(
+        default=None,
+        description="Human explanation of the failed preference rule, e.g. 'your preference is Remote, but this posting is On-site'",
+    )
     insufficient_evidence: bool = False
     requirements: List[Dict[str, Any]] = Field(default_factory=list)
     unverified: List[str] = Field(default_factory=list)
@@ -4354,6 +4359,7 @@ def analyze_job_match_endpoint(
             apply_recommendation=det_match_details["recommendation"],
             eligible=det_match_details["eligible"],
             ineligibility_reason=det_match_details["ineligibility_reason"],
+            ineligibility_detail=det_match_details.get("ineligibility_detail"),
             strengths=det_match_details["strengths"],
             gaps=det_match_details["gaps"],
             partials=det_match_details["partials"],
@@ -4399,6 +4405,32 @@ def analyze_job_match_endpoint(
 
     # FALLBACK PATH: Full LLM extraction (only if classifier fails). Bounded so an
     # offline/slow local model cannot block the interactive request for the full timeout.
+    #
+    # A scan can capture page source instead of the posting: a wrapper container's textContent
+    # includes its inline <script> body (LinkedIn ships a window.location snippet in the page),
+    # which clears the length floor but contains no requirements. An LLM pass cannot score it —
+    # it only spends the interactive budget and fails outright when no local model is resident.
+    # Report thin evidence instead, the same contract the deterministic path uses for a
+    # requirement-less posting.
+    if looks_like_page_source(description):
+        logger.info(
+            "Match analysis skipped: captured text is page source, not a description (len=%d).",
+            len(description),
+        )
+        return MatchAnalyzeResponse(
+            match_score=None,
+            strengths=[],
+            gaps=[],
+            feedback=(
+                "Not enough of the job description could be read from this page to score it. "
+                "Open the full posting, then re-process."
+            ),
+            analysis_source="insufficient",
+            insufficient_evidence=True,
+            resume_available=True,
+            error="insufficient_evidence",
+        )
+
     try:
         assessment, match = assess_job_requirements(
             resume_text,
@@ -4431,7 +4463,7 @@ def analyze_job_match_endpoint(
 
     strengths, gaps, partials = _derive_strengths_gaps(assessment, match)
 
-    eligible, ineligibility_reason = _check_eligibility(
+    eligible, ineligibility_reason, ineligibility_detail = _check_eligibility(
         db, payload.job_title, payload.location, description
     )
     # The LLM can return a thin assessment too; never let one seniority/education line become
@@ -4463,6 +4495,7 @@ def analyze_job_match_endpoint(
         over_qualified=match.over_qualified,
         eligible=eligible,
         ineligibility_reason=ineligibility_reason,
+        ineligibility_detail=ineligibility_detail,
         insufficient_evidence=insufficient,
         requirements=[r.model_dump() for r in assessment.requirements],
         unverified=match.unverified,
@@ -4735,6 +4768,16 @@ def _company_looks_like_a_sentence(name: str) -> bool:
             " application",
             " interview",
             " update",
+            # Process phrasing a status mail's subject is built from. "Next Steps" is what the
+            # interview is about, not the employer, and it became a tracked company row.
+            "next step",
+            "status update",
+            "action required",
+            "offer letter",
+            "thank you",
+            "no reply",
+            "do not reply",
+            "reminder",
         )
     )
 
@@ -5269,24 +5312,45 @@ def _ensure_tracked_job_for_email_event(db, ev):
     requisition_id, _req_source = extract_requisition_id(
         ev.get("subject") or "", ev.get("snippet") or ""
     )
+    if not requisition_id and (ev.get("requisition_id") or "").strip():
+        # The staged card kept the id its mail quoted; the synthesized subject here would not
+        # carry it.
+        requisition_id, _req_source = (ev["requisition_id"].strip(), "email")
     wanted_tokens = _title_tokens(role)
     siblings = (
         db.query(Job)
         .filter(Job.company_id == comp.id, Job.status.notin_(("Rejected", "Not Interested")))
         .all()
     )
-    # Cross-source duplicates: the same application reaches the tracker from a job board and a
-    # TA/HR reply with different word order, punctuation, a years suffix or a parenthetical.
-    # The role matcher normalises both sides; an ambiguous result is not a winner.
-    role_match = match_role(role, [j for j in siblings if j.status not in ("Rejected", "Not Interested")])
+    # An explicit "create a new row" (the operator's own choice in the review queue) must always
+    # produce a row, and must not attach to one of several same-titled siblings by guesswork. The
+    # employer requisition breaks the tie: a sibling storing it is the application the mail is
+    # about, and when no sibling stores it the posting is genuinely untracked, so create it.
+    explicit_create = bool(ev.get("explicit_create"))
     exists = []
-    if role_match.job is not None and role_match.score >= 0.5:
-        exists = [role_match.job]
-    if not exists:
-        exists = [j for j in siblings if wanted_tokens and _title_tokens(j.title) == wanted_tokens]
-    if not exists:
-        exists = [j for j in siblings if (j.title or "").strip().lower() == role.strip().lower()]
-    if not exists and role.strip().lower() == "open role":
+    role_match = None
+    requisition_proves_new_row = False
+    if explicit_create and requisition_id:
+        req_match = [
+            j for j in siblings
+            if (j.requisition_id or "").strip() == requisition_id
+        ]
+        if len(req_match) == 1:
+            exists = req_match
+        elif not req_match:
+            requisition_proves_new_row = True
+    if not exists and not requisition_proves_new_row:
+        # Cross-source duplicates: the same application reaches the tracker from a job board and a
+        # TA/HR reply with different word order, punctuation, a years suffix or a parenthetical.
+        # The role matcher normalises both sides; an ambiguous result is not a winner.
+        role_match = match_role(role, [j for j in siblings if j.status not in ("Rejected", "Not Interested")])
+        if role_match.job is not None and role_match.score >= 0.5:
+            exists = [role_match.job]
+        if not exists:
+            exists = [j for j in siblings if wanted_tokens and _title_tokens(j.title) == wanted_tokens]
+        if not exists:
+            exists = [j for j in siblings if (j.title or "").strip().lower() == role.strip().lower()]
+    if not exists and not requisition_proves_new_row and role.strip().lower() == "open role":
         # The mail named no title, so it cannot prove which requisition it belongs to. When the
         # employer has exactly one application still in play, that is the application it is about;
         # more than one means a new row would be a guess (and a duplicate), so let the operator
@@ -5294,16 +5358,20 @@ def _ensure_tracked_job_for_email_event(db, ev):
         live = [j for j in siblings if _is_live_application(j)]
         if len(live) == 1:
             exists = live
-        elif len(live) > 1:
+        elif len(live) > 1 and not explicit_create:
             return None
-    elif role_match.ambiguous and role.strip().lower() != "open role":
+    elif (
+        role_match is not None
+        and role_match.ambiguous
+        and role.strip().lower() != "open role"
+    ):
         # Two siblings fit the role equally. Prefer the single live application among them (a
         # discovery row and its real application share a title); otherwise a third row would be
         # a guess and a duplicate, so the caller must attach it explicitly.
         live_tied = [j for j in role_match.candidates if _is_live_application(j)]
         if len(live_tied) == 1:
             exists = live_tied
-        else:
+        elif not explicit_create:
             return None
     if exists:
         # The same title can exist twice (a discovery row and the real application): attach to the
@@ -5497,6 +5565,12 @@ def _stage_email_application(db, ev) -> bool:
                 setattr(row, key, ev[key])
         if ev.get("snippet"):
             row.snippet = (ev["snippet"] or "")[:SNIPPET_CHARS]
+        if not (row.requisition_id or "").strip():
+            req, _req_src = extract_requisition_id(
+                ev.get("subject") or "", ev.get("snippet") or "", ev.get("body") or ""
+            )
+            if req:
+                row.requisition_id = req
         if employer_domain:
             row.domain = employer_domain
         elif (row.domain or "").strip() and _is_ats_or_freemail_domain(row.domain):
@@ -5565,6 +5639,14 @@ def _stage_email_application(db, ev) -> bool:
                     snippet=(ev.get("snippet") or "")[:SNIPPET_CHARS],
                     message_id=ev.get("message_id") or None,
                     thread_id=ev.get("thread_id") or None,
+                    requisition_id=(
+                        extract_requisition_id(
+                            ev.get("subject") or "",
+                            ev.get("snippet") or "",
+                            ev.get("body") or "",
+                        )[0]
+                        or None
+                    ),
                 )
             )
             db.flush()
@@ -6464,8 +6546,14 @@ def _pending_candidate_jobs(db, company_name: str) -> List[Dict[str, Any]]:
     }
     rows.sort(key=lambda job: (rank.get(job.status, 7), -job.id))
     return [
-        {"id": job.id, "title": job.title, "status": job.status,
-         "applied_at": job.applied_at.isoformat() if job.applied_at else ""}
+        {
+            "id": job.id,
+            "title": job.title,
+            "status": job.status,
+            "location": job.location or "",
+            "requisition_id": job.requisition_id or "",
+            "applied_at": job.applied_at.isoformat() if job.applied_at else "",
+        }
         for job in rows
     ]
 
@@ -6492,7 +6580,10 @@ def list_pending_email_applications(
                 "id": r.id,
                 "company": r.company,
                 "domain": r.domain or "",
-                "role": r.role,
+                # Stored as parsed (older cards hold a whole subject fragment); the cleaned form is
+                # what the card should read and what a created row should be titled.
+                "role": _clean_role_candidate(r.role) or r.role,
+                "requisition_id": r.requisition_id or "",
                 "event_type": r.event_type,
                 "confidence": r.confidence,
                 "first_seen": r.first_seen.isoformat() if r.first_seen else "",
@@ -6530,10 +6621,20 @@ def accept_pending_email_application(
                 "ok": False,
                 "detail": f"That application belongs to {target_company or 'another employer'}.",
             }
+        if (pending.requisition_id or "").strip() and not (
+            target.requisition_id or ""
+        ).strip():
+            # The mail quoted the requisition; attaching is where it becomes a durable key.
+            target.requisition_id = pending.requisition_id.strip()
+            target.requisition_source = target.requisition_source or "email"
     ev = {
         "company": pending.company,
         "domain": pending.domain or "",
-        "role": pending.role,
+        "role": _clean_role_candidate(pending.role) or pending.role,
+        # Explicit create: the operator asked for a new row, so sibling ambiguity must not turn
+        # the request into "Could not create a tracked job".
+        "explicit_create": not job_id,
+        "requisition_id": pending.requisition_id or "",
         "event_type": pending.event_type,
         "snippet": pending.snippet or "",
         "subject": f"{pending.company} {pending.role}",

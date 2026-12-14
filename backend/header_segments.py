@@ -48,6 +48,17 @@ _NON_EMPLOYER_TOKENS = frozenset(
 )
 
 _TRAILING_PUNCT = re.compile(r"[\s.,;:|\-–—]+$")
+
+# Process/status phrasing is never an employer, however it is capitalised. A rejection mail whose
+# subject is "Next Steps | <role>" typed "Next Steps" as a company and minted a tracked row under
+# it. Anchored so a real brand that merely contains a role word survives.
+_STATUS_PHRASE_RE = re.compile(
+    r"^(?:next\s+steps?|application\s+(?:update|status|received|successful|confirmed)"
+    r"|status\s+update|your\s+application|interview\s+(?:invitation|request|update|next\s+steps)"
+    r"|offer\s+letter|action\s+required|thank\s+you|decision(?:\s+update)?|reminder"
+    r"|no\s+reply|do\s+not\s+reply|update)(?:\b|$)",
+    re.IGNORECASE,
+)
 _VERIFIED = re.compile(r"\(\s*verified job\s*\)", re.I)
 _PIPE_SPLIT = re.compile(r"\s*\|\|?\s*")
 _NOTIFICATION_PREFIX = re.compile(r"^\s*(?:message replied|re|fwd|fw)\s*:\s*", re.I)
@@ -115,6 +126,8 @@ def _company_value(text: str, known_companies: Iterable[str] = ()) -> str:
     if not candidate or len(candidate) > 60 or len(candidate.split()) > 5:
         return ""
     if _URL_OR_CTA.search(candidate):
+        return ""
+    if _STATUS_PHRASE_RE.match(candidate):
         return ""
     if is_bucket_company(candidate):
         return ""

@@ -259,6 +259,30 @@ def test_match_analyze_empty_assessment_returns_error_no_fake_score(mock_assess,
     assert data["error"]
 
 
+@patch("backend.main.assess_job_requirements")
+def test_match_analyze_page_source_returns_insufficient_without_llm(mock_assess, db_session):
+    """A scan that captured inline script must not reach the LLM (nor fake a score)."""
+    _add_active_resume(db_session)
+
+    res = client.post("/api/match/analyze", json={
+        "job_title": "Software Engineer",
+        "company": "Acme",
+        "job_description": (
+            "var __nspid = window.location.search.slice(1).split('&').find("
+            "qp=>qp.includes('a=') ? true : false); var x = 1;"
+        ),
+    })
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["analysis_source"] == "insufficient"
+    assert data["insufficient_evidence"] is True
+    assert data["match_score"] is None
+    assert data["error"] == "insufficient_evidence"
+    assert "could be read from this page" in data["feedback"]
+    mock_assess.assert_not_called()
+
+
 @patch("backend.main.assess_job_requirements", side_effect=RuntimeError("model offline"))
 def test_match_analyze_exception_returns_error_no_fake_score(mock_assess, db_session):
     _add_active_resume(db_session)
@@ -324,6 +348,9 @@ def test_match_analyze_ineligible_posting_recommends_skip(db_session):
         def rejection_reason(self, *a):
             return "work_mode"
 
+        def rejection_detail(self, *a):
+            return "your preference is Remote, but this posting is On-site"
+
     with patch("backend.preference_filter.PreferenceFilter.from_db", return_value=_Filter()):
         res = client.post("/api/match/analyze", json={
             "job_title": "Backend Engineer",
@@ -334,6 +361,7 @@ def test_match_analyze_ineligible_posting_recommends_skip(db_session):
     data = res.json()
     assert data["eligible"] is False
     assert data["ineligibility_reason"] == "work_mode"
+    assert data["ineligibility_detail"] == "your preference is Remote, but this posting is On-site"
     assert data["apply_recommendation"] == "skip"
     assert data["match_score"] is not None
     assert data["insufficient_evidence"] is False

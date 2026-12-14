@@ -288,6 +288,12 @@ body {
     justify-content: flex-end;
 }
 
+/* Option labels carry id + requisition + location; keep the picker from stretching the banner. */
+.email-review-row .filter-select {
+    min-width: 240px;
+    max-width: 460px;
+}
+
 /* "Reviewing last sync (N)" chip that appears on the feed tab row */
 .review-batch-chip {
     display: inline-flex;

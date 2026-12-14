@@ -389,7 +389,9 @@ def _deterministic_match(
         if gated and score is not None:
             score = min(score, scoring_config.cap_when_below_floor)
         over_qualified = features.over_qualified_flag > 0.5
-        eligible, ineligibility_reason = _check_eligibility(db, job_title, location, description)
+        eligible, ineligibility_reason, ineligibility_detail = _check_eligibility(
+            db, job_title, location, description
+        )
         band, recommendation = band_and_recommendation(
             score, scoring_config, gated=gated, over_qualified=over_qualified
         )
@@ -478,6 +480,7 @@ def _deterministic_match(
             "feedback": feedback,
             "eligible": eligible,
             "ineligibility_reason": ineligibility_reason,
+            "ineligibility_detail": ineligibility_detail,
             "insufficient_evidence": not sufficient,
             "method": "classifier_v1",
             "score_method": "classifier_v1",
@@ -492,19 +495,29 @@ def _deterministic_match(
         )
         raise
 
-def _check_eligibility(db, job_title: str, location: str, description: str) -> tuple[bool, Optional[str]]:
-    """Checks if the job is eligible based on user preferences."""
+def _check_eligibility(
+    db, job_title: str, location: str, description: str
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """``(eligible, reason_code, human detail)`` for the preference filter.
+
+    The detail names *why* the rule failed in the posting's own terms ("your preference is
+    Remote, but this posting is On-site"), because a bare ``work_mode`` code tells the reader
+    nothing about what to change.
+    """
     try:
         # Evaluate even when the posting carries no location: title, skip-topic and work-mode
         # filters still apply, and a blank location must not exempt a posting (finding 95).
         from backend.preference_filter import PreferenceFilter
 
-        reason = PreferenceFilter.from_db(db).rejection_reason(
-            job_title, location, description
-        )
+        pf = PreferenceFilter.from_db(db)
+        reason = pf.rejection_reason(job_title, location, description)
         if reason:
-            return False, reason
+            detail = None
+            describe = getattr(pf, "rejection_detail", None)
+            if callable(describe):
+                detail = describe(reason, job_title, location, description)
+            return False, reason, detail
     except Exception as e:
         logger.debug(f"Eligibility check skipped: {e}")
-    return True, None
+    return True, None, None
 

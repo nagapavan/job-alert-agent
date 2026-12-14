@@ -1669,3 +1669,21 @@ def test_email_created_company_remembers_the_employer_domain(db_session):
     assert job is not None
     comp = db_session.query(Company).filter(Company.name == "Umbrella").one()
     assert comp.domain == "umbrella.test"
+
+
+def test_a_status_phrase_is_never_materialised_as_the_employer(db_session):
+    """A rejection mail's process phrase ("Next Steps") must not become a tracked company."""
+    from backend.main import _ensure_tracked_job_for_email_event
+
+    job = _ensure_tracked_job_for_email_event(db_session, {
+        "company": "Next Steps",
+        "role": "Principal Software Engineer",
+        "subject": "Next Steps | Principal Software Engineer",
+        "snippet": "We would like to move your application forward.",
+        "domain": "relay.example",
+    })
+    db_session.commit()
+
+    assert job is None
+    assert db_session.query(Job).filter(Job.title == "Principal Software Engineer").count() == 0
+    assert db_session.query(Company).filter(Company.name == "Next Steps").count() == 0

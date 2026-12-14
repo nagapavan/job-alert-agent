@@ -512,11 +512,33 @@ class JobAgentRuntimeAdapter {
         : rec === "apply_with_caution" ? "⚠️ Apply with caution"
         : rec === "skip" ? "⛔ Skip"
         : "Unverified";
-      lines.push(`Recommendation: ${label}${band ? ` (${band} match)` : ""}`);
+      // "(Good match)" next to "Skip" read as a contradiction: the band describes fit, the
+      // label describes the decision, and a preference veto is what turned one into the other.
+      lines.push(`Recommendation: ${label}${band ? ` (fit band: ${band})` : ""}`);
       lines.push("");
     }
     if (data.eligible === false && data.ineligibility_reason) {
-      lines.push(`⛔ Not eligible: ${String(data.ineligibility_reason).trim()}`);
+      const codes = {
+        work_mode: "work mode",
+        location: "location",
+        title: "title",
+        skip_topic: "skip topic"
+      };
+      const reasons = {
+        work_mode: "the posting's work mode does not match your preference",
+        location: "the location is outside your target locations",
+        title: "the title is outside your target titles",
+        skip_topic: "the posting mentions a topic you chose to skip"
+      };
+      const code = String(data.ineligibility_reason).trim();
+      const detail = String(data.ineligibility_detail || "").trim();
+      // Prefer the backend's concrete explanation: "work mode" alone does not say whether the
+      // posting is on-site, hybrid, or silent — i.e. nothing the reader can act on.
+      lines.push(
+        detail
+          ? `⛔ Not eligible — ${codes[code] || code.replace(/_/g, " ")}: ${detail}`
+          : `⛔ Not eligible: ${reasons[code] || code.replace(/_/g, " ")}`
+      );
       lines.push("");
     }
     lines.push(`Match Alignment: ${score == null ? "Not scored" : `${score}%`}`, "");

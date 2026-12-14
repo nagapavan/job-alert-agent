@@ -1382,3 +1382,98 @@ def test_pending_candidates_lead_with_the_furthest_application(db_session):
 
     rows = _pending_candidate_jobs(db_session, "Globex")
     assert [row["id"] for row in rows] == [interview.id, applied.id]
+
+
+def test_pending_candidates_carry_the_fields_that_tell_identical_titles_apart(db_session):
+    """Two postings with the same title must be distinguishable in the attach picker."""
+    from backend.main import _pending_candidate_jobs
+
+    company = Company(name="Initech", domain="initech.example")
+    db_session.add(company)
+    db_session.flush()
+    db_session.add_all([
+        Job(company_id=company.id, title="Principal Software Engineer", status="Shortlisted",
+            location="Bengaluru, India", requisition_id="200012345"),
+        Job(company_id=company.id, title="Principal Software Engineer", status="Shortlisted",
+            location="Remote - India", requisition_id="200045678"),
+    ])
+    db_session.commit()
+
+    rows = _pending_candidate_jobs(db_session, "Initech")
+    assert len(rows) == 2
+    # The row id is always present; the employer requisition and location only when stored.
+    assert all(row["id"] for row in rows)
+    assert {row["requisition_id"] for row in rows} == {"200012345", "200045678"}
+    assert {row["location"] for row in rows} == {"Bengaluru, India", "Remote - India"}
+
+
+def test_role_is_trimmed_back_to_the_title_inside_a_status_subject():
+    """A subject keeps talking after the role; only the title belongs on the card."""
+    from backend.scraper import _clean_role_candidate, extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Acme - position of Principal Software Engineer, 200012345. We appreciate your "
+        "interest in a career (rejection)",
+        "",
+        "recruiter@acme.example",
+    )
+    assert extracted["role"] == "Principal Software Engineer"
+    # Whitespace-separated dashes are part of real titles and must survive.
+    assert _clean_role_candidate("Senior Engineer - Platform") == "Senior Engineer - Platform"
+
+
+def test_requisition_is_read_from_scalar_subject_shapes():
+    """Employer ATS mail writes the id after a comma or behind a label, not only in parentheses."""
+    from backend.requisition import extract_requisition_id
+
+    assert extract_requisition_id(
+        "Acme - position of Principal Software Engineer, 200012345. We appreciate your interest"
+    ) == ("200012345", "generic")
+    assert extract_requisition_id("Your application for Job ID: 200012345")[0] == "200012345"
+    assert extract_requisition_id("Principal Software Engineer (200067890)")[0] == "200067890"
+    assert extract_requisition_id("Compensation is competitive")[0] == ""
+
+
+def test_staged_card_keeps_the_requisition_the_mail_quoted(db_session):
+    from backend.database import PendingEmailApplication
+    from backend.main import _stage_email_application
+
+    event = {
+        "company": "Acme", "domain": "acme.example", "role": "Principal Software Engineer",
+        "event_type": "rejection", "confidence": 0.9,
+        "subject": "Acme - position of Principal Software Engineer, 200012345. We appreciate it",
+        "snippet": "We are not moving forward with your application.",
+        "message_id": "req-card-1", "thread_id": "th-1",
+    }
+    assert _stage_email_application(db_session, event) is True
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.requisition_id == "200012345"
+
+
+def test_explicit_create_is_not_blocked_by_ambiguous_siblings(db_session):
+    """Picking "Create a new row" must create it, even when the employer has many live rows."""
+    from backend.database import PendingEmailApplication
+    from backend.main import accept_pending_email_application
+
+    comp = Company(name="Initech", domain="initech.example")
+    db_session.add(comp)
+    db_session.flush()
+    for idx in range(3):
+        db_session.add(Job(company_id=comp.id, title="Principal Software Engineer",
+                           status="Shortlisted", url=f"https://x/{idx}"))
+    card = PendingEmailApplication(
+        company="Initech", domain="initech.example", role="Principal Software Engineer",
+        event_type="rejection", confidence=0.8, state="pending",
+        requisition_id="200012345",
+    )
+    db_session.add(card)
+    db_session.commit()
+
+    result = accept_pending_email_application(pending_id=card.id, db=db_session, job_id=None)
+
+    assert result["ok"] is True
+    created = db_session.query(Job).filter(Job.id == result["job_id"]).one()
+    assert created.requisition_id == "200012345"
+    assert db_session.query(Job).filter(Job.company_id == comp.id).count() == 4

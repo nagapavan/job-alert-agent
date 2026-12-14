@@ -1825,6 +1825,34 @@ def _split_role_location(role: str) -> tuple:
     return role, None
 
 
+_ROLE_LEAD_IN_RE = re.compile(
+    r"^(?:position\s+of|position\s*[:#-]\s*|application\s+for|your\s+application\s+for"
+    r"|update\s+on|regarding|interview\s+for|offer\s+for|re\s*:\s*|fw[d]?\s*:\s*)\s*",
+    re.IGNORECASE,
+)
+# A subject keeps talking after the role: a requisition number, a sentence, a pipe card's next
+# segment. None of that is part of the title.
+_ROLE_CUT_RE = re.compile(r",\s*\d{5,12}\b|\s[.!?]\s|\s*[|;]\s*")
+_MAX_ROLE_CHARS = 110
+
+
+def _clean_role_candidate(role: str) -> str:
+    """Trims a role lifted out of a mail subject back to the title inside it.
+
+    "position of Principal Software Engineer, 200012345. We appreciate your interest in a career"
+    is one subject with a role in it, not a job title. Whitespace-separated dashes are left
+    alone on purpose: "Senior Engineer - Platform" is a real title.
+    """
+    text = (role or "").strip()
+    for _ in range(2):
+        text = _ROLE_LEAD_IN_RE.sub("", text).strip()
+    cut = _ROLE_CUT_RE.search(text)
+    if cut:
+        text = text[: cut.start()].strip()
+    text = text.strip(" .,-–—:;")
+    return text[:_MAX_ROLE_CHARS].strip()
+
+
 def _resolve_role_and_location(subject: str, snippet: str = "") -> tuple:
     """Resolves the role and peels a trailing location into a separate field."""
     role = _resolve_role_from_email(subject, snippet)
@@ -1921,6 +1949,8 @@ def extract_company_and_role_from_email_header(
     company = employer or agency
 
     role, location = _resolve_role_and_location(subject, snippet)
+    if role:
+        role = _clean_role_candidate(role)
     if not location:
         # "Principal Engineer: ... at Globex (Remote, India)" — the parenthetical is the place.
         _head, parenthetical = split_company_location(subject)

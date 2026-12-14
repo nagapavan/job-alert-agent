@@ -482,6 +482,9 @@ class PendingEmailApplication(Base):
     # Kept so accepting the card can record which message produced the application link.
     message_id = Column(String(255), nullable=True)
     thread_id = Column(String(255), nullable=True)
+    # Employer requisition quoted by the mail ("…, 200012345."). The strongest attribution key
+    # the mail carries: it names one posting, unlike company+title, which can repeat.
+    requisition_id = Column(String(64), nullable=True)
 
     __table_args__ = (
         UniqueConstraint(
@@ -1024,6 +1027,8 @@ def _auto_migrate(engine) -> None:
                     conn.execute(text("ALTER TABLE pending_email_applications ADD COLUMN message_id VARCHAR(255);"))
                 if "thread_id" not in col_names:
                     conn.execute(text("ALTER TABLE pending_email_applications ADD COLUMN thread_id VARCHAR(255);"))
+                if "requisition_id" not in col_names:
+                    conn.execute(text("ALTER TABLE pending_email_applications ADD COLUMN requisition_id VARCHAR(64);"))
         except Exception as mig_err:
             logger.error(f"Schema auto-migration failed for table 'pending_email_applications': {mig_err}")
 
