@@ -242,3 +242,20 @@ def test_rescore_refuses_an_alert_snippet_and_keeps_the_previous_score(db_sessio
     assert res.status_code == 409
     db_session.refresh(job)
     assert job.match_score == 72.0
+
+
+@patch("backend.job_scoring.assess_job_requirements")
+def test_score_job_with_engine_insufficient_evidence_is_unscored(mock_assess, db_session):
+    """A title-only posting leaves seniority as the only requirement; do not score it."""
+    result = _score_job_with_engine(
+        db_session,
+        "Principal Engineer with Python.",
+        "Principal Engineer\nHyderabad, India\nA role on our team.",
+        parsed_resume={
+            "experience": [{"title": "Principal Engineer", "dates": "2018 - 2026"}]
+        },
+        job_title="Principal Engineer",
+    )
+    assert result.scored is False
+    assert result.score is None
+    mock_assess.assert_not_called()

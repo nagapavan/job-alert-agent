@@ -168,22 +168,27 @@ def estimate_total_years(
 
 
 def latest_seniority(parsed_json: Optional[Dict[str, Any]]) -> str:
-    """Coarse seniority of the candidate: the higher of the latest role and the summary.
+    """Coarse seniority of the candidate.
 
-    A resume can describe the current level in its summary ("Principal / Senior Staff") while
-    the latest role title carries only a leadership qualifier ("… Leader"). Reading the title
-    alone reported a principal-level candidate as below principal and produced a false gap.
+    The latest role title is authoritative. A prose summary may only lift a *generic*
+    leadership title ("Engineering Team Leader") or fill in a missing title; it must never
+    override a concrete level ("Senior Engineer"). A summary describes the work a candidate
+    wants as often as the level they hold, so letting it win turned a senior title into a
+    principal match and inflated the score (week-48 regression).
     """
     parsed = parsed_json or {}
     entries = parsed.get("experience") or []
-    levels = []
-    if entries:
-        levels.append(seniority_level(str(entries[0].get("title") or "")))
-    levels.append(seniority_level(str(parsed.get("summary") or "")))
-    known = [level for level in levels if level in SENIORITY_RANK]
-    if not known:
+    if not entries:
         return "unknown"
-    return max(known, key=SENIORITY_RANK.get)
+    title_level = seniority_level(str(entries[0].get("title") or ""))
+    if title_level not in ("unknown", "lead"):
+        return title_level
+    summary_level = seniority_level(str(parsed.get("summary") or ""))
+    if summary_level not in SENIORITY_RANK:
+        return title_level
+    if title_level == "unknown" or SENIORITY_RANK[summary_level] > SENIORITY_RANK[title_level]:
+        return summary_level
+    return title_level
 
 
 def estimate_technology_years(

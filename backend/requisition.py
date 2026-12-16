@@ -24,6 +24,14 @@ _PATTERNS: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("workday", re.compile(r"\b(R-?\d{5,8})\b")),
     # A bare requisition id in parentheses: "Principal Software Engineer (200045102)"
     ("generic", re.compile(r"\((\d{6,12})\)")),
+    # Labelled forms: "Job ID: 200012345", "Requisition #200012345".
+    ("generic", re.compile(
+        r"\b(?:job|position|posting|requisition)\s*(?:id|number|no\.?)?\s*[:#-]\s*(\d{5,12})\b",
+        re.I,
+    )),
+    # Comma-separated id after the role, as employer ATS mail writes it:
+    # "position of Principal Software Engineer, 200012345. We appreciate…"
+    ("generic", re.compile(r",\s*(\d{6,12})\b(?=[.,;)\s]|$)")),
 )
 
 

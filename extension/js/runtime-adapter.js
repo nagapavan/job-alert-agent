@@ -392,6 +392,18 @@ class JobAgentRuntimeAdapter {
         });
         if (resp.ok) {
           const res = await resp.json();
+          if (res.insufficient_evidence || res.analysis_source === "insufficient") {
+            // A thin extraction is not an error and must not fall through to the on-device
+            // model, which would invent a score from the same short text.
+            return {
+              matchScore: null,
+              analysis: res.feedback || "Not enough requirements could be extracted from this posting to score it.",
+              analysis_source: "insufficient",
+              job_id: res.job_id || resolvedJobId || null,
+              error: "insufficient_evidence",
+              mode: "connected"
+            };
+          }
           if (res.match_score == null || res.analysis_source === "error") {
             backendError = res.error || "The backend could not produce a score for this posting.";
             console.warn("Backend could not produce a match score:", backendError);
@@ -500,14 +512,36 @@ class JobAgentRuntimeAdapter {
         : rec === "apply_with_caution" ? "⚠️ Apply with caution"
         : rec === "skip" ? "⛔ Skip"
         : "Unverified";
-      lines.push(`Recommendation: ${label}${band ? ` (${band} match)` : ""}`);
+      // "(Good match)" next to "Skip" read as a contradiction: the band describes fit, the
+      // label describes the decision, and a preference veto is what turned one into the other.
+      lines.push(`Recommendation: ${label}${band ? ` (fit band: ${band})` : ""}`);
       lines.push("");
     }
     if (data.eligible === false && data.ineligibility_reason) {
-      lines.push(`⛔ Not eligible: ${String(data.ineligibility_reason).trim()}`);
+      const codes = {
+        work_mode: "work mode",
+        location: "location",
+        title: "title",
+        skip_topic: "skip topic"
+      };
+      const reasons = {
+        work_mode: "the posting's work mode does not match your preference",
+        location: "the location is outside your target locations",
+        title: "the title is outside your target titles",
+        skip_topic: "the posting mentions a topic you chose to skip"
+      };
+      const code = String(data.ineligibility_reason).trim();
+      const detail = String(data.ineligibility_detail || "").trim();
+      // Prefer the backend's concrete explanation: "work mode" alone does not say whether the
+      // posting is on-site, hybrid, or silent — i.e. nothing the reader can act on.
+      lines.push(
+        detail
+          ? `⛔ Not eligible — ${codes[code] || code.replace(/_/g, " ")}: ${detail}`
+          : `⛔ Not eligible: ${reasons[code] || code.replace(/_/g, " ")}`
+      );
       lines.push("");
     }
-    lines.push(`Match Alignment: ${score}%`, "");
+    lines.push(`Match Alignment: ${score == null ? "Not scored" : `${score}%`}`, "");
     lines.push("Key Strengths Detected:");
     lines.push(strengths.length ? strengths.map(s => `• ${s}`).join("\n") : "• No direct strengths detected.");
     lines.push("");

@@ -47,6 +47,12 @@ GMAIL_STATUS_SENDERS = (
     # Workday's own mail domain (tenant addresses are <company>@myworkday.com); the
     # myworkdayjobs.com host in a body link is not the sender.
     "OR from:myworkday.com "
+    # Scheduling / assessment vendors already recognised as relays by the classifier. Their mail
+    # is status mail (a screen or a round was scheduled), but it was never listed before because
+    # only the employer ATS domains were queried.
+    "OR from:goodtime.io OR from:modernloop.io OR from:hirevue.com OR from:sparkhire.com "
+    "OR from:karat.com OR from:karat.io OR from:vidcruiter.com OR from:paradox.ai "
+    "OR from:eightfold.ai OR from:phenompeople.com OR from:successfactors.com "
     # LinkedIn *message* notifications (recruiter outreach), not the alert digests.
     "OR from:hit-reply@linkedin.com OR from:inmail-hit-reply@linkedin.com "
     "OR from:messages-noreply@linkedin.com OR from:messaging-digest-noreply@linkedin.com "
@@ -54,6 +60,28 @@ GMAIL_STATUS_SENDERS = (
 )
 
 GMAIL_STATUS_SUBJECT_CUES = "OR " + cue_clause()
+
+# Strong status phrases that usually live in the body, past the Gmail snippet. Searching the body
+# (no ``subject:`` prefix) is what catches "we will not be moving forward" and "technical round
+# scheduled" on mail whose subject is just "<Employer> Update".
+GMAIL_STATUS_BODY_CUES = (
+    '"not moving forward" OR "other candidates" OR "technical round" OR "next round" '
+    'OR "screening round" OR "schedule your interview" OR "interview availability" '
+    'OR "keep you in mind" OR "wish you all the best" OR "thank you for meeting"'
+)
+
+# Vendors that mail *about* an interview rather than about a job digest. Only for these does a
+# body-borne status classification override a general snippet.
+_SCHEDULING_VENDOR_DOMAINS = {
+    "goodtime.io", "modernloop.io", "hirevue.com", "sparkhire.com", "karat.com", "karat.io",
+    "vidcruiter.com", "paradox.ai", "eightfold.ai", "phenompeople.com", "calendly.com",
+}
+
+
+def _is_scheduling_vendor(domain: str) -> bool:
+    d = (domain or "").strip().lower()
+    return any(d == blocked or d.endswith("." + blocked) for blocked in _SCHEDULING_VENDOR_DOMAINS)
+
 
 
 # Alert senders never appear in the status pass, so their volume cannot push status mail out
@@ -206,11 +234,17 @@ def _labels_clause(extra: Optional[List[str]] = None) -> str:
 def build_status_query(after: Optional[str] = None, window_days: int = STATUS_WINDOW_DAYS,
                        before: Optional[str] = None,
                        labels: Optional[List[str]] = None,
-                       extra_senders: Optional[List[str]] = None) -> str:
+                       extra_senders: Optional[List[str]] = None,
+                       extra_subjects: Optional[List[str]] = None) -> str:
     """Narrow query for application status mail and recruiter outreach."""
     window = _window_clause(after, window_days, before)
+    subject_extra = " OR ".join(
+        f'subject:"{name.replace(chr(34), "")}"' for name in (extra_subjects or []) if name.strip()
+    )
     sources = (f"{GMAIL_STATUS_SENDERS} {GMAIL_STATUS_SUBJECT_CUES} "
-               f"{_extra_senders_clause(extra_senders)}").strip()
+               f"OR {GMAIL_STATUS_BODY_CUES} "
+               f"{_extra_senders_clause(extra_senders)} "
+               f"{('OR ' + subject_extra) if subject_extra else ''}").strip()
     label_clause = _labels_clause(labels)
     if label_clause:
         sources = f"({sources}) OR {label_clause}"
@@ -523,9 +557,10 @@ def _html_to_text(raw_html: str) -> str:
 
 
 def _extract_payload_text(payload: dict) -> str:
-    """Walks a Gmail message payload, preferring text/plain over text/html."""
+    """Walks a Gmail message payload, preferring text/plain, then calendar text, then HTML."""
     plain_parts: List[str] = []
     html_parts: List[str] = []
+    calendar_parts: List[str] = []
 
     def _walk(part: dict) -> None:
         if not part:
@@ -539,12 +574,25 @@ def _extract_payload_text(payload: dict) -> str:
                 plain_parts.append(decoded)
             elif mime == "text/html":
                 html_parts.append(decoded)
+            elif mime == "text/calendar":
+                calendar_parts.append(decoded)
         for child in part.get("parts", []) or []:
             _walk(child)
 
     _walk(payload)
     if plain_parts:
         return "\n".join(p for p in plain_parts if p).strip()
+    if calendar_parts:
+        # An invite is often calendar-only: pull the human fields so the subject/role parser has
+        # something to read. Unfold RFC 5545 continuation lines first.
+        fields: List[str] = []
+        for raw in calendar_parts:
+            unfolded = re.sub(r"\r?\n[ \t]", "", raw or "")
+            for line in unfolded.splitlines():
+                if re.match(r"(?i)^(summary|description|location)\s*[:;]", line):
+                    fields.append(line.split(":", 1)[-1].strip())
+        if fields:
+            return "\n".join(fields)
     if html_parts:
         return _html_to_text("\n".join(html_parts)).strip()
     return ""
@@ -615,6 +663,97 @@ def _utc_today():
     return datetime.now(timezone.utc).date()
 
 
+def _active_company_channel_senders(db, limit: int = 80) -> List[str]:
+    """Verified channels of employers with an application in play, for the status query.
+
+    A channel is a concrete sender endpoint: an employer domain or an ATS tenant address. Only
+    verified channels expand the query; a learned agency domain stays out until confirmed.
+    """
+    if db is None:
+        return []
+    from backend.database import Company, CompanyChannel, Job
+
+    live = ("Applied", "Screening", "Interview Scheduling", "Interview", "Offered")
+    try:
+        rows = (
+            db.query(CompanyChannel.value)
+            .join(Company, Company.id == CompanyChannel.company_id)
+            .join(Job, Job.company_id == Company.id)
+            .filter(CompanyChannel.verified.is_(True), Job.status.in_(live))
+            .distinct()
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - a query convenience must never break the sync
+        return []
+    out: List[str] = []
+    for (value,) in rows:
+        v = (value or "").strip().lower()
+        if v and v not in out:
+            out.append(v)
+    return out[:limit]
+
+
+def _active_employer_domains(db, limit: int = 60) -> List[str]:
+    """Domains of employers with an application still in play, for the status query.
+
+    The query otherwise knows only ATS senders and subject cues, so a TA follow-up from the
+    employer's own domain with a generic subject ("Thank you for meeting with us!") is never
+    listed. Live applications are a small, bounded set, so this cannot drown the pass.
+    """
+    if db is None:
+        return []
+    from backend.database import Company, Job
+    from backend.scraper import _is_ats_or_freemail_domain
+
+    live = ("Applied", "Screening", "Interview Scheduling", "Interview", "Offered")
+    try:
+        rows = (
+            db.query(Company.domain)
+            .join(Job, Job.company_id == Company.id)
+            .filter(Company.domain.isnot(None), Job.status.in_(live))
+            .distinct()
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - an audit convenience must never break the sync
+        return []
+    out: List[str] = []
+    for (domain,) in rows:
+        d = (domain or "").strip().lower()
+        if d and not _is_ats_or_freemail_domain(d) and d not in out:
+            out.append(d)
+    return out[:limit]
+
+
+def _active_employer_names(db, limit: int = 60) -> List[str]:
+    """Employer names with an application still in play, for subject-cue matching.
+
+    A mail from an employer's former domain (or a recruiter's own domain) still usually names the
+    employer in the subject. Searching the live employers' names is bounded and catches that case
+    without adding every tracked company to the query.
+    """
+    if db is None:
+        return []
+    from backend.database import Company, Job
+
+    live = ("Applied", "Screening", "Interview Scheduling", "Interview", "Offered")
+    try:
+        rows = (
+            db.query(Company.name)
+            .join(Job, Job.company_id == Company.id)
+            .filter(Company.name.isnot(None), Job.status.in_(live))
+            .distinct()
+            .all()
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    out: List[str] = []
+    for (name,) in rows:
+        n = (name or "").strip()
+        if len(n) >= 4 and n not in out:
+            out.append(n)
+    return out[:limit]
+
+
 def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
                     state_out: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """
@@ -669,6 +808,23 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
         meta = fetch_message_metadata(service, mid)
         cls = classify_email(meta["subject"], meta["snippet"], meta["sender"])
         classification = cls["category"]
+        # The decisive sentence often sits past the Gmail snippet ("we will not be moving
+        # forward", "technical round scheduled"). Fetch the (bounded, quote-stripped) body for
+        # candidate status mail and let a body-borne status read win over a general snippet.
+        relay_domain = _sender_domain(meta["sender"])
+        body = ""
+        body_candidate = (
+            classification in STATUS_EVENT_TYPES
+            or classification == "general"
+            or _is_scheduling_vendor(relay_domain)
+        )
+        if body_candidate:
+            body = fetch_message_body(service, mid)
+            if body:
+                body_cls = classify_email(meta["subject"], body, meta["sender"])
+                if body_cls["category"] in STATUS_EVENT_TYPES:
+                    cls = body_cls
+                    classification = body_cls["category"]
         # A LinkedIn *message* notification relays a recruiter: a body-borne "next steps" must
         # not become an interview event. Require the cue in the subject, or an existing link.
         if (
@@ -684,19 +840,18 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
         processed = False
         if classification in STATUS_EVENT_TYPES:
             extracted = extract_company_and_role_from_email_header(
-                meta["subject"], meta["snippet"], meta["sender"]
+                meta["subject"], body or meta["snippet"], meta["sender"]
             )
             company = extracted.get("company")
             # A relay hides the employer, so "no company" here is not "not an application":
             # emit the event and let the relay parser name the employer. Dropping it before
             # that step is why "Application Successful: <Employer> - …" mails vanished.
-            relay_domain = _sender_domain(meta["sender"])
             relay_sender = bool(relay_domain) and _is_ats_or_freemail_domain(relay_domain) \
                 and not _is_freemail_domain(relay_domain)
             if company or relay_sender:
                 events.append({
                     "company": company,
-                    "domain": _sender_domain(meta["sender"]),
+                    "domain": relay_domain,
                     "role": extracted.get("role"),
                     "location": extracted.get("location"),
                     "event_type": classification,
@@ -704,6 +859,9 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
                     "ats_sender": cls["ats_sender"],
                     "subject": meta["subject"],
                     "snippet": meta["snippet"],
+                    # The body is classification/extraction input, not a stored JD. Downstream
+                    # cue checks read it; the description stays the short snippet.
+                    "body": body[:4000],
                     "sender": meta["sender"],
                     "date": meta["date"],
                     # Attribution keys: the message id makes the decision a record, and the
@@ -800,6 +958,11 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
     job_labels = list(dict.fromkeys(discover_job_labels(service) + configured_labels))
     extra_senders = [domain.strip() for domain in
                      (settings.get("extra_senders") or "").split(",") if domain.strip()]
+    # Employer domains of live applications: TA/HR follow-ups from the employer's own domain
+    # often carry no subject cue, so the status pass must know those domains explicitly.
+    extra_senders = list(dict.fromkeys(extra_senders + _active_employer_domains(db)))
+    extra_senders = list(dict.fromkeys(extra_senders + _active_company_channel_senders(db)))
+    extra_subjects = _active_employer_names(db)
 
     def _window(pass_name: str, window_days: int) -> Dict[str, Any]:
         """Resolves this pass's window: a backfill slice, or the steady-state watermark.
@@ -835,6 +998,7 @@ def _run_gmail_sync(db, stats: Optional[Dict[str, Any]] = None,
             if pass_name == "status":
                 kwargs["labels"] = job_labels
                 kwargs["extra_senders"] = extra_senders
+                kwargs["extra_subjects"] = extra_subjects
             query = build(window["after"], **kwargs)
             ids = list_message_ids_for(service, query, cap)
             per_pass[pass_name] = len(ids)

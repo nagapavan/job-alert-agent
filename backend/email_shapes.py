@@ -18,7 +18,7 @@ from dataclasses import dataclass
 # Bump when a rule/guard changes what an existing message would classify as. ``ProcessedEmail``
 # records the version that decided a message; a message decided by an older version is re-read
 # once instead of staying deduped forever.
-EMAIL_CLASSIFIER_VERSION = 1
+EMAIL_CLASSIFIER_VERSION = 4
 from typing import Pattern, Sequence, Tuple
 
 
@@ -90,8 +90,8 @@ RULES: Sequence[Rule] = (
         r"be proceeding|decided to go in a different direction|move in a different direction|not "
         r"successful|unsuccessful|we regret to inform|decided not to proceed|pursue other "
         r"candidates|not a match|gone with another candidate|will not be extending an offer|no "
-        r"longer being considered|wish you the best|wish you all the best|decided to move forward "
-        r"with other|move forward with other candidates)\b",
+        r"longer being considered|wish you the best|wish you all the best|keep you in mind|"
+        r"decided to move forward with other|move forward with other candidates)\b",
         priority=80, weight=1.0,
         query_terms=("regret", "not moving forward"),
     ),
@@ -146,6 +146,15 @@ RULES: Sequence[Rule] = (
         priority=65, weight=0.5,
         query_terms=(),
     ),
+    Rule(
+        # "Your application to <role> at <company>": a sent/acknowledged notification from a job
+        # board. The role is in the middle, so the "your <word> application" form never matches.
+        "application.sent_to", "application_received",
+        r"\byour application (?:to|for) (?:the )?[\w&.'’/+-]+(?: [\w&.'’/+-]+){0,8} at [\w&.'’/+-]+",
+        priority=64, weight=1.0,
+        veto=(r"application follow\s?up", r"application (?:was )?(?:received|submitted)"),
+        query_terms=("your application to",),
+    ),
 
     # --- interview ---------------------------------------------------------------------------
     Rule(
@@ -169,9 +178,11 @@ RULES: Sequence[Rule] = (
         "interview.scheduling", "interview",
         r"\b(?:schedule (?:a|your) (?:time|interview)|interview availability|self-?schedule|"
         r"pick a time|select a time slot|choose a time slot|technical discussion|technical round|"
-        r"final round|panel)\b",
+        r"next round|round [0-9]|final round|panel|hiring manager (?:round|interview)|"
+        r"screening (?:round )?(?:completed|done))\b",
         priority=60, weight=0.8,
-        query_terms=("scheduling", "availability", "next steps", "technical round"),
+        query_terms=("scheduling", "availability", "next steps", "technical round", "next round",
+                     "hiring manager", "screening completed"),
     ),
 
     # --- screening: HR-only screens stay their own stage -------------------------------------
@@ -214,7 +225,7 @@ GUARDS: Sequence[Guard] = (
     # Personal calendar invites carry no recruiting anchor.
     Guard("guard.personal_calendar", r".*", scope="subject",
           veto=(r"\b(?:interview|screen(?:ing)?|panel|technical|candidate|recruit|assessment|"
-                r"offer|role|engineer|developer|designer|analyst|manager)\b",)),
+                r"offer|role|engineer|developer|designer|analyst|manager|round|hiring)\b",)),
     # Candidate-side follow-ups are not employer decisions.
     Guard("guard.application_followup", r"\bapplication follow\s?up\b"),
     # Bank / utility noise that happens to contain "successful".
@@ -231,6 +242,8 @@ QUERY_TERMS: Tuple[str, ...] = tuple(
     # Kept for the alert/digest pass and for subjects that are status-shaped but have no rule of
     # their own (availability, "was viewed", "applying").
     "availability", "was viewed", "applying", "assessment", "job opportunity", "career opportunities",
+    # Follow-up mail after an interview often has no decision word in the subject.
+    "thank you for meeting", "meeting with us", "thank you for your time",
 )
 
 

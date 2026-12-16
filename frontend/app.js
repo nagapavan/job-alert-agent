@@ -4983,18 +4983,32 @@ function renderEmailReviewBanner() {
     const row = (item) => {
         const domainLabel = item.domain || item.company;
         const candidates = item.candidate_jobs || [];
-        // A mail whose subject names no role still belongs to an application the tracker already
-        // has; let the operator pick it instead of minting a second row.
+        // Identical titles are common (one employer, several postings with the same title), so
+        // every option carries the tracker row id and the employer requisition id — the number
+        // the mail's subject usually quotes — plus location, so a pick can be verified before
+        // the mail is attached to the wrong application.
+        const optionLabel = (j) => {
+            const bits = [`#${j.id}`, j.title, `(${j.status})`];
+            if (j.requisition_id) bits.push(`req ${j.requisition_id}`);
+            if (j.location) bits.push(j.location);
+            return bits.join(" · ");
+        };
+        // The mail quotes an employer requisition; when exactly one tracked row stores it, that
+        // row is the application the mail is about — preselect it instead of leaving the operator
+        // to compare numbers by eye.
+        const req = String(item.requisition_id || "").trim();
+        const reqMatches = req ? candidates.filter((j) => String(j.requisition_id || "").trim() === req) : [];
+        const statedReq = req ? ` (req ${escapeHTML(req)})` : "";
         const picker = candidates.length ? `
                     <select id="email-review-target-${item.id}" class="filter-select" title="Attach this email to an existing application">
                         <option value="">Create a new row</option>
-                        ${candidates.map(j => `<option value="${j.id}">${escapeHTML(j.title)} (${escapeHTML(j.status)})</option>`).join("")}
+                        ${candidates.map(j => `<option value="${j.id}"${reqMatches.length === 1 && reqMatches[0].id === j.id ? " selected" : ""} title="${escapeHTML(optionLabel(j))}">${escapeHTML(optionLabel(j))}</option>`).join("")}
                     </select>` : "";
         return `
             <div class="email-review-row">
                 <span class="sync-banner-icon">📥</span>
                 <span class="sync-banner-text">
-                    <strong>${escapeHTML(item.company)} · ${escapeHTML(item.role)}</strong>
+                    <strong>${escapeHTML(item.company)} · ${escapeHTML(item.role)}</strong>${statedReq}
                     (${escapeHTML(item.event_type)}) — tracked application from an email awaiting
                     your decision
                 </span>

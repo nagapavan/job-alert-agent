@@ -115,6 +115,145 @@ def test_extract_company_strips_trailing_punctuation(monkeypatch):
     assert res["company"] == "Acme"
 
 
+def test_extract_role_from_a_body_decision_sentence(monkeypatch):
+    """A decision mail names the role in the body, not the subject."""
+    monkeypatch.setattr("backend.scraper._company_aliases_cache", [])
+    res = extract_company_and_role_from_email_header(
+        subject="Globex Update",
+        snippet=(
+            "We will not be moving forward with your candidacy for the Principal Software "
+            "Engineer (Apache, Kafka, Terraform) position at this time."
+        ),
+        sender="jobs@globex.com",
+    )
+    assert res["role"] == "Principal Software Engineer (Apache, Kafka, Terraform)"
+
+
+def test_application_cue_reads_the_fetched_body():
+    from backend.main import _email_has_application_cue
+
+    assert _email_has_application_cue({
+        "subject": "Globex Update",
+        "snippet": "Following up with feedback.",
+        "body": "Unfortunately we will not be moving forward with your candidacy.",
+    })
+    assert not _email_has_application_cue({
+        "subject": "Globex Update",
+        "snippet": "Following up with feedback.",
+        "body": "",
+    })
+
+
+def test_active_employer_domains_and_names_come_from_live_applications(db_session):
+    from backend.gmail_client import _active_employer_domains, _active_employer_names
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.flush()
+    db_session.add_all([
+        Job(company_id=comp.id, title="Engineer", status="Interview"),
+        Job(company_id=comp.id, title="Old Role", status="Rejected"),
+    ])
+    db_session.commit()
+
+    assert "globex.test" in _active_employer_domains(db_session)
+    assert "Globex" in _active_employer_names(db_session)
+
+
+def test_a_decision_attaches_to_the_only_live_application(db_session):
+    """A rejection for a differently-titled role still closes the employer's only live app."""
+    from backend.main import _apply_email_events_to_db
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.flush()
+    job = Job(company_id=comp.id, title="Member of Technical Staff, Kernel",
+              status="Interview", applied_at=datetime.datetime.now(datetime.timezone.utc))
+    db_session.add(job)
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "Globex", "domain": "globex.test", "role": "Lead Developer, Portworx Backup",
+        "event_type": "rejection", "confidence": 0.9,
+        "subject": "Globex: Thank you for meeting with us!",
+        "snippet": "",
+        "body": "We will keep you in mind for future opportunities. We wish you all the best!",
+    }])
+    db_session.commit()
+
+    db_session.refresh(job)
+    assert job.status == "Rejected"
+
+
+def test_a_decision_with_two_live_applications_is_staged_not_guessed(db_session):
+    from backend.main import _apply_email_events_to_db
+
+    comp = Company(name="Globex", domain="globex.test")
+    db_session.add(comp)
+    db_session.flush()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db_session.add_all([
+        Job(company_id=comp.id, title="Member of Technical Staff, Kernel",
+            status="Interview", applied_at=now),
+        Job(company_id=comp.id, title="Lead Developer, Portworx Backup",
+            status="Applied", applied_at=now),
+    ])
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [{
+        "company": "Globex", "domain": "globex.test", "role": "Principal Engineer, Storage",
+        "event_type": "rejection", "confidence": 0.9,
+        "subject": "Globex: Thank you for meeting with us!",
+        "snippet": "",
+        "body": "We will keep you in mind for future opportunities. We wish you all the best!",
+    }])
+    db_session.commit()
+
+    assert db_session.query(Job).filter(Job.status == "Rejected").count() == 0
+    assert db_session.query(PendingEmailApplication).count() == 1
+
+
+def test_staging_is_idempotent_by_message_id(db_session):
+    """A re-read mail with a differently parsed role bumps its card instead of adding one."""
+    from backend.main import _stage_email_application
+
+    ev = {
+        "company": "Globex", "domain": "globex.test", "role": "Open Role",
+        "event_type": "interview", "confidence": 0.9,
+        "subject": "Globex virtual interview",
+        "snippet": "Please confirm your virtual interview slot.",
+        "message_id": "msg-1", "thread_id": "thread-1",
+    }
+    assert _stage_email_application(db_session, ev)
+    assert _stage_email_application(db_session, dict(ev, role="Software Engineer"))
+    db_session.commit()
+
+    cards = db_session.query(PendingEmailApplication).all()
+    assert len(cards) == 1
+    assert cards[0].role == "Software Engineer"
+    assert cards[0].email_count == 2
+
+
+def test_staged_card_does_not_store_a_relay_domain(db_session):
+    """A relay domain is not the employer; it must not become the suppression key."""
+    from backend.main import _apply_email_events_to_db
+    from backend.database import PendingEmailApplication
+
+    _apply_email_events_to_db(db_session, [
+        {
+            "company": "Globex", "domain": "linkedin.com", "role": "Open Role",
+            "event_type": "interview", "confidence": 0.9,
+            "subject": "Globex virtual interview",
+            "snippet": "Please confirm your virtual interview slot.",
+        }
+    ])
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.company == "Globex"
+    assert (card.domain or "") == ""
+
+
 def test_extract_aliases_still_win(monkeypatch):
     monkeypatch.setattr(
         "backend.scraper._company_aliases_cache", ["Enterpert"]
@@ -171,6 +310,35 @@ def test_apply_email_events_stages_when_not_auto_created(db_session):
     db_session.commit()
     assert db_session.query(Job).count() == 0
     assert db_session.query(PendingEmailApplication).count() == 1
+
+
+def test_two_mails_for_one_employer_stage_a_single_card(db_session):
+    """Direct + relay mail for the same employer must collapse, not stage two cards."""
+    from backend.main import _apply_email_events_to_db
+
+    db_session.add(Company(name="Acme Software", domain="acmesoftware.test"))
+    db_session.commit()
+
+    _apply_email_events_to_db(db_session, [
+        {
+            "company": "Acme Software", "domain": "greenhouse-mail.io", "role": "Open Role",
+            "event_type": "interview", "confidence": 0.9,
+            "subject": "Acme Software virtual interview",
+            "snippet": "Please confirm your virtual interview slot.",
+        },
+        {
+            "company": "Acme", "domain": "acme.test", "role": "Open Role",
+            "event_type": "interview", "confidence": 0.9,
+            "subject": "Acme virtual interview",
+            "snippet": "Please confirm your virtual interview slot.",
+        },
+    ])
+    db_session.commit()
+
+    cards = db_session.query(PendingEmailApplication).all()
+    assert len(cards) == 1
+    assert cards[0].company == "Acme Software"
+    assert cards[0].email_count == 2
 
 
 def test_apply_email_events_auto_creates_unambiguous(db_session):
@@ -1214,3 +1382,98 @@ def test_pending_candidates_lead_with_the_furthest_application(db_session):
 
     rows = _pending_candidate_jobs(db_session, "Globex")
     assert [row["id"] for row in rows] == [interview.id, applied.id]
+
+
+def test_pending_candidates_carry_the_fields_that_tell_identical_titles_apart(db_session):
+    """Two postings with the same title must be distinguishable in the attach picker."""
+    from backend.main import _pending_candidate_jobs
+
+    company = Company(name="Initech", domain="initech.example")
+    db_session.add(company)
+    db_session.flush()
+    db_session.add_all([
+        Job(company_id=company.id, title="Principal Software Engineer", status="Shortlisted",
+            location="Bengaluru, India", requisition_id="200012345"),
+        Job(company_id=company.id, title="Principal Software Engineer", status="Shortlisted",
+            location="Remote - India", requisition_id="200045678"),
+    ])
+    db_session.commit()
+
+    rows = _pending_candidate_jobs(db_session, "Initech")
+    assert len(rows) == 2
+    # The row id is always present; the employer requisition and location only when stored.
+    assert all(row["id"] for row in rows)
+    assert {row["requisition_id"] for row in rows} == {"200012345", "200045678"}
+    assert {row["location"] for row in rows} == {"Bengaluru, India", "Remote - India"}
+
+
+def test_role_is_trimmed_back_to_the_title_inside_a_status_subject():
+    """A subject keeps talking after the role; only the title belongs on the card."""
+    from backend.scraper import _clean_role_candidate, extract_company_and_role_from_email_header
+
+    extracted = extract_company_and_role_from_email_header(
+        "Acme - position of Principal Software Engineer, 200012345. We appreciate your "
+        "interest in a career (rejection)",
+        "",
+        "recruiter@acme.example",
+    )
+    assert extracted["role"] == "Principal Software Engineer"
+    # Whitespace-separated dashes are part of real titles and must survive.
+    assert _clean_role_candidate("Senior Engineer - Platform") == "Senior Engineer - Platform"
+
+
+def test_requisition_is_read_from_scalar_subject_shapes():
+    """Employer ATS mail writes the id after a comma or behind a label, not only in parentheses."""
+    from backend.requisition import extract_requisition_id
+
+    assert extract_requisition_id(
+        "Acme - position of Principal Software Engineer, 200012345. We appreciate your interest"
+    ) == ("200012345", "generic")
+    assert extract_requisition_id("Your application for Job ID: 200012345")[0] == "200012345"
+    assert extract_requisition_id("Principal Software Engineer (200067890)")[0] == "200067890"
+    assert extract_requisition_id("Compensation is competitive")[0] == ""
+
+
+def test_staged_card_keeps_the_requisition_the_mail_quoted(db_session):
+    from backend.database import PendingEmailApplication
+    from backend.main import _stage_email_application
+
+    event = {
+        "company": "Acme", "domain": "acme.example", "role": "Principal Software Engineer",
+        "event_type": "rejection", "confidence": 0.9,
+        "subject": "Acme - position of Principal Software Engineer, 200012345. We appreciate it",
+        "snippet": "We are not moving forward with your application.",
+        "message_id": "req-card-1", "thread_id": "th-1",
+    }
+    assert _stage_email_application(db_session, event) is True
+    db_session.commit()
+
+    card = db_session.query(PendingEmailApplication).one()
+    assert card.requisition_id == "200012345"
+
+
+def test_explicit_create_is_not_blocked_by_ambiguous_siblings(db_session):
+    """Picking "Create a new row" must create it, even when the employer has many live rows."""
+    from backend.database import PendingEmailApplication
+    from backend.main import accept_pending_email_application
+
+    comp = Company(name="Initech", domain="initech.example")
+    db_session.add(comp)
+    db_session.flush()
+    for idx in range(3):
+        db_session.add(Job(company_id=comp.id, title="Principal Software Engineer",
+                           status="Shortlisted", url=f"https://x/{idx}"))
+    card = PendingEmailApplication(
+        company="Initech", domain="initech.example", role="Principal Software Engineer",
+        event_type="rejection", confidence=0.8, state="pending",
+        requisition_id="200012345",
+    )
+    db_session.add(card)
+    db_session.commit()
+
+    result = accept_pending_email_application(pending_id=card.id, db=db_session, job_id=None)
+
+    assert result["ok"] is True
+    created = db_session.query(Job).filter(Job.id == result["job_id"]).one()
+    assert created.requisition_id == "200012345"
+    assert db_session.query(Job).filter(Job.company_id == comp.id).count() == 4

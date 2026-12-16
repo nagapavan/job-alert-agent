@@ -75,3 +75,38 @@ def test_prose_subject_reads_the_employer_and_the_parenthetical_location():
 def test_split_company_location_only_peels_a_place():
     assert split_company_location("Globex (Remote, India)") == ("Globex", "Remote, India")
     assert split_company_location("Globex (Series B)") == ("Globex (Series B)", "")
+
+
+def test_status_phrases_are_never_an_employer():
+    """A status mail's subject names the process, not the employer ("Next Steps | <role>")."""
+    for segment in (
+        "Next Steps",
+        "Next step",
+        "Your Application",
+        "Application status",
+        "Status update",
+        "Interview next steps",
+        "Offer letter",
+        "Action required",
+        "Thank you",
+    ):
+        kind, _value = classify_segment(segment)
+        assert kind != "company", segment
+
+
+def test_status_phrase_subject_does_not_mint_an_employer():
+    extracted = extract_company_and_role_from_email_header(
+        "Next Steps | Principal Software Engineer", "", "recruiter@example.com"
+    )
+    assert extracted["company"] != "Next Steps"
+    assert extracted["employer"] is None
+
+
+def test_real_pipe_card_employer_survives_the_status_guard():
+    """The guard is phrase-anchored: employer names are not process vocabulary."""
+    extracted = extract_company_and_role_from_email_header(
+        "Interview next steps || Principal Software Engineer || Globex || Remote",
+        "",
+        "recruiter@globex.example",
+    )
+    assert extracted["company"] == "Globex"

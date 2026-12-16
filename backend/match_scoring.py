@@ -114,6 +114,22 @@ def _coverage(reqs: List[RequirementItem], config: ScoringConfig) -> Optional[fl
     return earned / total
 
 
+# A score is only meaningful when the posting yielded a substantive requirement. Seniority or
+# education alone is not evidence of fit: one MET seniority line used to renormalise to 100%.
+# "Substantive" is defined negatively so an LLM extractor that leaves `kind` at its "other"
+# default still counts. A single genuine skill or years requirement is a valid assessment.
+NON_SUBSTANTIVE_REQUIREMENT_KINDS = ("seniority", "education")
+
+
+def evidence_is_sufficient(assessment: "RequirementAssessment") -> bool:
+    """True when an assessment has at least one substantive known must-have."""
+    return any(
+        r.kind not in NON_SUBSTANTIVE_REQUIREMENT_KINDS
+        for r in assessment.requirements
+        if r.status in KNOWN_STATUSES and r.category == MUST_HAVE
+    )
+
+
 def _band(score: Optional[float], config: ScoringConfig) -> str:
     if score is None:
         return "Unknown"
@@ -151,11 +167,17 @@ def band_and_recommendation(
 
 
 def compute_match(
-    assessment: RequirementAssessment, config: Optional[ScoringConfig] = None
+    assessment: RequirementAssessment,
+    config: Optional[ScoringConfig] = None,
+    require_evidence: bool = True,
 ) -> MatchResult:
     """Score an assessment: must-haves dominate, a must-have floor gates the result,
     unknown requirements are excluded from the denominator, and over-qualification is
-    advisory (never lowers the score)."""
+    advisory (never lowers the score).
+
+    By default a thin assessment (only seniority/education) yields no score, so every caller
+    inherits the guard. Pass ``require_evidence=False`` only to test the coverage arithmetic.
+    """
     config = config or ScoringConfig()
     reqs = list(assessment.requirements)
     known = [r for r in reqs if r.status in KNOWN_STATUSES]
@@ -165,6 +187,26 @@ def compute_match(
 
     must_cov = _coverage(must, config)
     nice_cov = _coverage(nice, config)
+    over_qualified = assessment.over_qualified or any(r.over_qualified for r in reqs)
+    missing_must = sorted(
+        (r for r in must if r.status == MISSING),
+        key=lambda r: _effective_weight(r, config),
+        reverse=True,
+    )
+
+    if require_evidence and not evidence_is_sufficient(assessment):
+        return MatchResult(
+            score=None,
+            band="Unknown",
+            apply_recommendation=UNKNOWN_RECOMMENDATION,
+            must_coverage=round(must_cov, 3) if must_cov is not None else None,
+            nice_coverage=round(nice_cov, 3) if nice_cov is not None else None,
+            over_qualified=over_qualified,
+            missing_must_haves=[r.text for r in missing_must if r.text],
+            unverified=unverified,
+            met_count=sum(1 for r in known if r.status == MET),
+            known_count=len(known),
+        )
 
     if must_cov is None and nice_cov is None:
         score = None
@@ -179,15 +221,8 @@ def compute_match(
     if gated and score is not None:
         score = min(score, config.cap_when_below_floor)
 
-    over_qualified = assessment.over_qualified or any(r.over_qualified for r in reqs)
     band, recommendation = band_and_recommendation(
         score, config, gated=gated, over_qualified=over_qualified
-    )
-
-    missing_must = sorted(
-        (r for r in must if r.status == MISSING),
-        key=lambda r: _effective_weight(r, config),
-        reverse=True,
     )
 
     return MatchResult(

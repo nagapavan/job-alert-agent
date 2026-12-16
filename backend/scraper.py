@@ -1751,18 +1751,22 @@ def _resolve_role_from_email(subject: str, snippet: str = "") -> str:
 
     # "Thanks for applying to <Role> at <Company>" and "We've received your application for the
     # <Role> Position" name the role in prose; the generic regex below would collapse both to a
-    # role noun ("Software Engineer") and lose the specialisation.
-    for pattern in (
-        r".*(?:applying|applied)\s+(?:to|for)\s+(?:the\s+)?(.+?)\s+at\s+",
-        r".*(?:application|applied)\s+for\s+(?:the\s+)?(.{3,120}?)\s+(?:position|role|opening)\b",
-    ):
-        # Greedy prefix: "Thanks for applying to Lyric! - Hi X! Thanks for applying to <Role> at
-        # Lyric" repeats the phrase, and only the last occurrence names the role.
-        match = re.search(pattern, subject or "", re.I)
-        if match:
-            title = match.group(1).strip(" .,-–—")
-            if 3 <= len(title) <= 110 and looks_like_role(title):
-                return title
+    # role noun ("Software Engineer") and lose the specialisation. The body carries the same
+    # phrasing on decision mail ("…your candidacy for the <Role> position"), so scan both.
+    for source in (subject, snippet):
+        for pattern in (
+            r".*(?:applying|applied)\s+(?:to|for)\s+(?:the\s+)?(.+?)\s+at\s+",
+            r".*(?:application|applied|candidacy)\s+for\s+(?:the\s+)?(.{3,120}?)\s+"
+            r"(?:position|role|opening)\b",
+            r".*\bfor\s+the\s+(.{3,120}?)\s+(?:position|role|opening)\b",
+        ):
+            # Greedy prefix: "Thanks for applying to Lyric! - Hi X! Thanks for applying to <Role>
+            # at Lyric" repeats the phrase, and only the last occurrence names the role.
+            match = re.search(pattern, source or "", re.I)
+            if match:
+                title = match.group(1).strip(" .,-–—")
+                if 3 <= len(title) <= 110 and looks_like_role(title):
+                    return title
 
     _dash_company, dash_role = _typed_dash_segments(subject)
     if dash_role and looks_like_role(dash_role):
@@ -1819,6 +1823,34 @@ def _split_role_location(role: str) -> tuple:
     if m and _looks_like_location(m.group(2)):
         return m.group(1).strip(), m.group(2).strip()
     return role, None
+
+
+_ROLE_LEAD_IN_RE = re.compile(
+    r"^(?:position\s+of|position\s*[:#-]\s*|application\s+for|your\s+application\s+for"
+    r"|update\s+on|regarding|interview\s+for|offer\s+for|re\s*:\s*|fw[d]?\s*:\s*)\s*",
+    re.IGNORECASE,
+)
+# A subject keeps talking after the role: a requisition number, a sentence, a pipe card's next
+# segment. None of that is part of the title.
+_ROLE_CUT_RE = re.compile(r",\s*\d{5,12}\b|\s[.!?]\s|\s*[|;]\s*")
+_MAX_ROLE_CHARS = 110
+
+
+def _clean_role_candidate(role: str) -> str:
+    """Trims a role lifted out of a mail subject back to the title inside it.
+
+    "position of Principal Software Engineer, 200012345. We appreciate your interest in a career"
+    is one subject with a role in it, not a job title. Whitespace-separated dashes are left
+    alone on purpose: "Senior Engineer - Platform" is a real title.
+    """
+    text = (role or "").strip()
+    for _ in range(2):
+        text = _ROLE_LEAD_IN_RE.sub("", text).strip()
+    cut = _ROLE_CUT_RE.search(text)
+    if cut:
+        text = text[: cut.start()].strip()
+    text = text.strip(" .,-–—:;")
+    return text[:_MAX_ROLE_CHARS].strip()
 
 
 def _resolve_role_and_location(subject: str, snippet: str = "") -> tuple:
@@ -1917,6 +1949,8 @@ def extract_company_and_role_from_email_header(
     company = employer or agency
 
     role, location = _resolve_role_and_location(subject, snippet)
+    if role:
+        role = _clean_role_candidate(role)
     if not location:
         # "Principal Engineer: ... at Globex (Remote, India)" — the parenthetical is the place.
         _head, parenthetical = split_company_location(subject)

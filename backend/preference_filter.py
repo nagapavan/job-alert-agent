@@ -251,22 +251,100 @@ def region_foreign_restriction(text: str, target_iso) -> bool:
     return False
 
 
+_WORK_MODE_REMOTE_RE = re.compile(
+    r"\b(?:fully[\s-]+remote|remote[\s-]+first|100\s*%\s*remote"
+    r"|remote[\s-]+(?:role|position|job|work|opportunity)"
+    r"|work\s+from\s+(?:home|anywhere)"
+    r"|distributed\s+team"
+    r"|location\s*[:\-]\s*remote"
+    r"|work\s*mode\s*[:\-]\s*remote)\b",
+    re.IGNORECASE,
+)
+_WORK_MODE_HYBRID_RE = re.compile(
+    r"\b(?:hybrid\s+(?:role|position|work(?:ing)?|model|schedule|arrangement|setup)"
+    r"|hybrid\s*[\(\-–—]"
+    r"|partially\s+remote"
+    r"|\d\s+days?\s+(?:a\s+week\s+)?(?:in|at)\s+(?:the\s+)?office)\b",
+    re.IGNORECASE,
+)
+_WORK_MODE_ONSITE_RE = re.compile(
+    r"\b(?:on-?site|in-?office|in\s+(?:the\s+)?office|office[\s-]+based"
+    r"|work\s+from\s+the\s+office)\b",
+    re.IGNORECASE,
+)
+_NEGATED_REMOTE_RE = re.compile(
+    r"\b(?:not|no|never)\s+(?:a\s+|an\s+|fully\s+)?remote\b"
+    r"|\bremote\s+(?:work\s+)?(?:is\s+)?not\s+(?:available|offered|permitted|allowed|possible)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_work_mode(text: str) -> str:
+    """Best-effort work mode (``remote`` / ``hybrid`` / ``onsite``) from description prose.
+
+    Returns ``""`` when the text does not *state* a work mode, so a caller can keep its other
+    signal. Only strong phrasings count ("fully remote", "remote role", "work from anywhere",
+    "hybrid role", "on-site"): a responsibility line mentioning "remote teams" or a perk list is
+    not a work-mode statement and must not flip the classification.
+    """
+    t = text or ""
+    if not t:
+        return ""
+    if _WORK_MODE_HYBRID_RE.search(t):
+        return "hybrid"
+    if _WORK_MODE_ONSITE_RE.search(t):
+        return "onsite"
+    if _WORK_MODE_REMOTE_RE.search(t) and not _NEGATED_REMOTE_RE.search(t):
+        return "remote"
+    return ""
+
+
+_REMOTE_TEXT_TOKENS = ("remote", "anywhere", "worldwide", "global", "distributed")
+
+
+def effective_work_mode(job_title: str, job_location: str, description: str = "") -> str:
+    """The work mode a posting *communicates*: location/title first, then body prose, else ``""``."""
+    text = f"{job_title or ''} {job_location or ''}".lower()
+    if any(token in text for token in _REMOTE_TEXT_TOKENS):
+        return "remote"
+    if "hybrid" in text:
+        return "hybrid"
+    if re.search(r"\bon-?site\b|\bin-?office\b|\bin\s+(?:the\s+)?office\b", text):
+        return "onsite"
+    return detect_work_mode(description)
+
+
 def check_workmode_match(
-    job_title: str, job_location: str, work_mode: Optional[str] = None
+    job_title: str,
+    job_location: str,
+    work_mode: Optional[str] = None,
+    description: str = "",
 ) -> bool:
     if not work_mode or work_mode.lower() == "all":
         return True
     wm = work_mode.strip().lower()
     text = f"{job_title} {job_location}".lower()
+    # Many postings (LinkedIn in particular) carry only a city in the location field and state
+    # the mode in the body, so a "remote" preference used to reject a remote role outright.
+    body_mode = detect_work_mode(description)
     if wm == "remote":
-        return any(
+        if any(
             r in text
             for r in ["remote", "anywhere", "worldwide", "global", "distributed"]
-        )
+        ):
+            return True
+        return body_mode == "remote"
     elif wm == "hybrid":
-        return "hybrid" in text or "remote" in text
+        if "hybrid" in text or "remote" in text:
+            return True
+        return body_mode in ("hybrid", "remote")
     elif wm == "onsite":
-        return "remote" not in text
+        if "remote" in text:
+            return False
+        # An explicit body statement outranks the absence of a location hint.
+        if body_mode:
+            return body_mode == "onsite"
+        return True
     return True
 
 
@@ -460,9 +538,31 @@ class PreferenceFilter:
             self.criteria.cities,
         )
 
-    def work_mode_ok(self, title: str, location: str) -> bool:
+    def work_mode_ok(self, title: str, location: str, description: str = "") -> bool:
         return check_workmode_match(
-            title or "", location or "", self.criteria.work_mode
+            title or "", location or "", self.criteria.work_mode, description or ""
+        )
+
+    def rejection_detail(
+        self, reason: str, title: str, location: str, description: str = ""
+    ) -> Optional[str]:
+        """Name the mismatch in the posting's terms, not as a rule code.
+
+        "work_mode" alone leaves the reader unable to act: they cannot tell whether the posting
+        is on-site, hybrid, or silent about it, nor what preference rejected it.
+        """
+        if reason != "work_mode":
+            return None
+        wanted = (self.criteria.work_mode or "").strip().lower()
+        if not wanted or wanted == "all":
+            return None
+        labels = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site"}
+        wanted_label = labels.get(wanted, wanted.title())
+        stated = labels.get(effective_work_mode(title, location, description))
+        if stated:
+            return f"your preference is {wanted_label}, but this posting is {stated}"
+        return (
+            f"your preference is {wanted_label}, but this posting does not state a work mode"
         )
 
     def rejection_reason(self, title: str, location: str, description: str = "") -> Optional[str]:
@@ -508,7 +608,7 @@ class PreferenceFilter:
             return "title"
         if not self.location_ok(location):
             return "location"
-        if not self.work_mode_ok(title, location):
+        if not self.work_mode_ok(title, location, description):
             return "work_mode"
         return None
 

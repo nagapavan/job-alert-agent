@@ -25,7 +25,7 @@ from backend.config import (
     decrypt_data,
 )
 from backend.database import Resume, UserPreference, get_scoring_config, get_user_preferences
-from backend.match_scoring import ScoringConfig
+from backend.match_scoring import MUST_HAVE, SKIP, ScoringConfig
 
 logger = logging.getLogger(__name__)
 
@@ -266,7 +266,7 @@ def _score_job_with_engine(
         return ScoringResult(
             score=det_match_details["score"],
             analysis=_deterministic_analysis_text(det_match_details),
-            scored=True,
+            scored=det_match_details["score"] is not None,
             method=det_match_details["method"],
             timestamp=datetime.datetime.now(datetime.timezone.utc),
             band=det_match_details["band"],
@@ -353,7 +353,7 @@ def _deterministic_match(
         build_jd_hints,
         extract_match_features,
     )
-    from backend.match_scoring import band_and_recommendation
+    from backend.match_scoring import band_and_recommendation, evidence_is_sufficient
 
     try:
         # Deterministic requirements so must/nice coverage is real (no LLM).
@@ -374,7 +374,10 @@ def _deterministic_match(
         features = extract_match_features(
             parsed_resume, jd_hints, assessment=assessment
         )
-        score = CLASSIFIER.predict(features)
+        # A title-only or partially extracted posting can leave seniority as the only known
+        # requirement; scoring that renormalises to 100%. Refuse a number instead.
+        sufficient = evidence_is_sufficient(assessment)
+        score = CLASSIFIER.predict(features) if sufficient else None
 
         scoring_config = ScoringConfig.from_mapping(get_scoring_config(db))
         # Same must-have floor as compute_match: a posting the candidate only half-qualifies
@@ -383,14 +386,18 @@ def _deterministic_match(
             features.must_count > 0
             and features.must_coverage < scoring_config.must_floor
         )
-        if gated:
+        if gated and score is not None:
             score = min(score, scoring_config.cap_when_below_floor)
         over_qualified = features.over_qualified_flag > 0.5
+        eligible, ineligibility_reason, ineligibility_detail = _check_eligibility(
+            db, job_title, location, description
+        )
         band, recommendation = band_and_recommendation(
             score, scoring_config, gated=gated, over_qualified=over_qualified
         )
-
-        eligible, ineligibility_reason = _check_eligibility(db, job_title, location, description)
+        if not eligible:
+            # "Apply" next to "Not eligible" is contradictory; the preference filter wins.
+            recommendation = SKIP
 
         # Surface the requirement breakdown so the score is transparent, not a black box.
         strengths, gaps, partials = _derive_strengths_gaps(assessment)
@@ -412,40 +419,49 @@ def _deterministic_match(
             coverage_bits.append(f"nice-to-have {round(features.nice_coverage * 100)}%")
         else:
             coverage_bits.append("no nice-to-have requirements")
-        feedback = (
-            f"Matched {met_count} of {len(known_reqs)} requirements "
-            f"({', '.join(coverage_bits)})."
-        )
+        known_must = [r for r in known_reqs if r.category == MUST_HAVE]
+        if sufficient:
+            feedback = (
+                f"Matched {met_count} of {len(known_reqs)} requirements "
+                f"({', '.join(coverage_bits)})."
+            )
+        else:
+            feedback = (
+                f"Only {len(known_must)} verifiable must-have requirement(s) could be extracted "
+                f"({', '.join(coverage_bits)}). No score is shown because the posting may be "
+                "incomplete or the resume may be missing evidence; open the full posting and retry."
+            )
         # No partial-coverage sentence here: the count would have to match the panel's
         # `partials` list (must-have only, capped, minus entries padded into strengths), and
         # any "see below" wording is wrong in at least one of the two renderers.
         # Surface technology-tenure comparisons so the user can judge borderline cases.
         tenure_notes = []
-        for r in assessment.requirements:
-            if (
-                r.kind != "experience_years"
-                or r.scope != "technology"
-                or not r.technology
-            ):
-                continue
-            need = (
-                f"{r.min_years:g}+ yrs"
-                if r.min_years is not None
-                else "the required experience"
-            )
-            if r.evidence == "unconfirmed":
-                tenure_notes.append(
-                    f"{r.technology}: requires {need}, but the resume does not state the tenure "
-                    f"— not enough information to confirm; please decide"
+        if sufficient:
+            for r in assessment.requirements:
+                if (
+                    r.kind != "experience_years"
+                    or r.scope != "technology"
+                    or not r.technology
+                ):
+                    continue
+                need = (
+                    f"{r.min_years:g}+ yrs"
+                    if r.min_years is not None
+                    else "the required experience"
                 )
-            elif r.evidence == "not found":
-                tenure_notes.append(
-                    f"{r.technology}: requires {need}, but no evidence was found in the resume"
-                )
-            else:
-                tenure_notes.append(
-                    f"{r.technology}: requires {need}, resume {r.evidence} ({r.status})"
-                )
+                if r.evidence == "unconfirmed":
+                    tenure_notes.append(
+                        f"{r.technology}: requires {need}, but the resume does not state the tenure "
+                        f"— not enough information to confirm; please decide"
+                    )
+                elif r.evidence == "not found":
+                    tenure_notes.append(
+                        f"{r.technology}: requires {need}, but no evidence was found in the resume"
+                    )
+                else:
+                    tenure_notes.append(
+                        f"{r.technology}: requires {need}, resume {r.evidence} ({r.status})"
+                    )
         if tenure_notes:
             feedback += " Tenure check — " + "; ".join(tenure_notes) + "."
         return {
@@ -464,6 +480,8 @@ def _deterministic_match(
             "feedback": feedback,
             "eligible": eligible,
             "ineligibility_reason": ineligibility_reason,
+            "ineligibility_detail": ineligibility_detail,
+            "insufficient_evidence": not sufficient,
             "method": "classifier_v1",
             "score_method": "classifier_v1",
         }
@@ -477,19 +495,29 @@ def _deterministic_match(
         )
         raise
 
-def _check_eligibility(db, job_title: str, location: str, description: str) -> tuple[bool, Optional[str]]:
-    """Checks if the job is eligible based on user preferences."""
+def _check_eligibility(
+    db, job_title: str, location: str, description: str
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """``(eligible, reason_code, human detail)`` for the preference filter.
+
+    The detail names *why* the rule failed in the posting's own terms ("your preference is
+    Remote, but this posting is On-site"), because a bare ``work_mode`` code tells the reader
+    nothing about what to change.
+    """
     try:
         # Evaluate even when the posting carries no location: title, skip-topic and work-mode
         # filters still apply, and a blank location must not exempt a posting (finding 95).
         from backend.preference_filter import PreferenceFilter
 
-        reason = PreferenceFilter.from_db(db).rejection_reason(
-            job_title, location, description
-        )
+        pf = PreferenceFilter.from_db(db)
+        reason = pf.rejection_reason(job_title, location, description)
         if reason:
-            return False, reason
+            detail = None
+            describe = getattr(pf, "rejection_detail", None)
+            if callable(describe):
+                detail = describe(reason, job_title, location, description)
+            return False, reason, detail
     except Exception as e:
         logger.debug(f"Eligibility check skipped: {e}")
-    return True, None
+    return True, None, None
 

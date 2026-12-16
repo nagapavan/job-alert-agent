@@ -219,11 +219,46 @@
   }
 
   // Heuristic: reject captured text that is actually JS/CSS source rather than prose.
+  // A count-the-keywords rule missed short inline fragments (a page's analytics snippet is
+  // two or three tokens of code and still 120+ chars), which then became a "job description".
+  // Two independent signals guard the same defect: unambiguous code constructs, and the
+  // punctuation density of bundled/minified source (prose keeps {}=>; out of it).
   function looksLikeCode(text) {
-    const s = (text || "").slice(0, 2000);
+    const s = (text || "").slice(0, 2000).trim();
     if (!s) return false;
-    const signals = (s.match(/=>|function\s*\(|var\s+[A-Za-z_$]+\s*=|const\s+[A-Za-z_$]+\s*=|let\s+[A-Za-z_$]+\s*=|this\.[A-Za-z_$]+\s*=|;\s*}|return\s+[A-Za-z_$]+\./g) || []).length;
-    return signals >= 5;
+    const strong = (
+      s.match(
+        /\b(?:var|let|const)\s+[A-Za-z_$][\w$]*\s*=|\bfunction\b\s*[\w$]*\s*\(|=>|\bwindow\.[A-Za-z_$]|\bdocument\.[A-Za-z_$]|\.location\.|\.slice\s*\(|\.split\s*\(|\.find\s*\(|\bconsole\.|addEventListener\s*\(|getElementById\s*\(|\bthis\.[A-Za-z_$]|__[A-Za-z][\w$]*\s*=/g
+      ) || []
+    ).length;
+    const sentences = (s.match(/[.!?]\s+[A-Z]/g) || []).length;
+    // Code keywords alone are not decisive: a real posting can quote a snippet or mention
+    // `window.location`. Require the text to also look like source (dense punctuation) or to
+    // have no sentence structure at all.
+    if (strong >= 2 && (sentences === 0 || symbolsDensity(s) > 0.04)) return true;
+    const symbols = (s.match(/[{}()[\];=<>|&$#@\\]/g) || []).length;
+    const density = symbols / s.length;
+    if (strong >= 1 && density > 0.06) return true;
+    // Stylesheet source: rule blocks with declarations. Prose never packs three of them.
+    const decls = (s.match(/[a-z-]+\s*:\s*[^;{}]{1,60};/gi) || []).length;
+    if (decls >= 3 && /\.[a-z][\w-]*\s*\{/i.test(s)) return true;
+    const proseWords = (s.match(/\b[A-Za-z]{3,}\b/g) || []).length;
+    return density > 0.12 && sentences === 0 && proseWords < s.length / 40;
+  }
+
+  function symbolsDensity(s) {
+    return (s.match(/[{}()[\];=<>|&$#@\\]/g) || []).length / (s.length || 1);
+  }
+
+  // Rendered text of a container. innerText is layout-aware (it omits <script>/<style> and
+  // hidden subtrees); textContent is not, so using it as a blanket fallback puts inline
+  // bundle source into the description. Only fall back to textContent for a visible node
+  // whose innerText is empty (e.g. a detached-but-rendered clone).
+  function visibleText(el) {
+    if (!el) return "";
+    const rendered = (el.innerText || "").trim();
+    if (rendered) return rendered;
+    return isVisuallyHidden(el) ? "" : (el.textContent || "").trim();
   }
 
   function _htmlToText(html) {
@@ -299,6 +334,25 @@
   // LinkedIn replaced its job-detail DOM: JSON-LD JobPosting is no longer emitted and the
   // old `.jobs-description__content` class is gone. The stable, job-scoped hook is the
   // `JobDetails_AboutTheJob_<jobId>` id prefix, handled in the Tier-1 selector list below.
+
+  // LinkedIn keeps changing the class names around its description pane, so also cut the
+  // description out of the rendered page text. innerText never contains <script> source, so
+  // this cannot reproduce the "JS snippet as job description" defect, and the section is
+  // delimited on both sides so the feed/company chrome around it stays out. Used only when
+  // the container tiers found nothing.
+  function extractLinkedInDescription() {
+    const body = (document.body && document.body.innerText) || "";
+    if (!body) return "";
+    const start = body.search(
+      /(?:^|\n)\s*(?:About the job|Job description|Description)\s*(?:\n|$)/i
+    );
+    if (start < 0) return "";
+    const rest = body.slice(start);
+    const end = rest.search(
+      /\n\s*(?:About the company|Similar jobs|People also viewed|Jobs you may like|Set alert for similar jobs|Show more jobs|Report this job)\b/i
+    );
+    return (end > 0 ? rest.slice(0, end) : rest).trim().slice(0, 15000);
+  }
 
   // Host-agnostic challenge/blocked-page detection. Only an *actual* challenge surface
   // counts: a challenge URL, a *visible* reCAPTCHA challenge iframe, or a page whose
@@ -444,11 +498,14 @@
     let best = "";
     for (const sel of selectors) {
       for (const el of deepQueryAll(sel)) {
-        const text = (el.innerText || el.textContent || "").trim();
-        if (text.length > best.length) best = text;
+        const text = visibleText(el);
+        if (text.length > best.length && !looksLikeCode(text)) best = text;
       }
     }
-    if (!best) best = deepRootsText();
+    if (!best) {
+      const roots = deepRootsText();
+      if (!looksLikeCode(roots)) best = roots;
+    }
     return best;
   }
 
@@ -495,8 +552,8 @@
     }
 
     return {
-      title: title || document.title || "Target Position",
-      company: company || "Target Company",
+      title: title || document.title || "",
+      company: company || "",
       description: description.slice(0, 15000),
       url: window.location.href,
       location: extractJobLocation(),
@@ -527,7 +584,7 @@
   function isGenericJobTitle(text) {
     const t = (text || "").trim().toLowerCase();
     if (!t || t.length < 8) return true;
-    return /^(job details?|job posting|job description|job|careers?|opportunit(?:y|ies)|apply(?: now)?|position|single position)(\s+(?:at|with|by|-)\s+.+)?$/.test(t);
+    return /^(job details?|job posting|job description|job|careers?|opportunit(?:y|ies)|apply(?: now)?|position|single position|target position|target company|posting)(\s+(?:at|with|by|-)\s+.+)?$/.test(t);
   }
 
   function extractJobMetadata() {
@@ -564,6 +621,7 @@
         break;
       }
     }
+    if (looksLikeCode(title)) title = "";
 
     // 2. Company Extraction
     const isGenericCompanyName = (str) => {
@@ -664,8 +722,8 @@
     const isLinkedIn = ats === "linkedin";
     if (isChallengeOrBlockedPage()) {
       return {
-        title: title || document.title || "Target Position",
-        company: company || "Target Company",
+        title: title || document.title || "",
+        company: company || "",
         description: "",
         url: window.location.href,
         atsType: ats,
@@ -697,17 +755,51 @@
         ".job-details",
         ".basic-layout__main",
         ".body-copy.rich-text",
-        ".collapsible__content.rich-text"
+        ".collapsible__content.rich-text",
+        // LinkedIn description body variants (older + current markup)
+        ".jobs-description-content__text",
+        ".jobs-description__container"
       ];
       let best = "";
       for (const sel of descSelectors) {
         for (const el of deepQueryAll(sel)) {
-          const text = (el.innerText || el.textContent || "").trim();
-          if (text.length > best.length) best = text;
+          const text = visibleText(el);
+          // Skip a container carrying inline source: the whole point of the tiered
+          // extractor is to fall through to a renderable description, not to keep code.
+          if (text.length > best.length && !looksLikeCode(text)) best = text;
         }
       }
       if (best.length > (description || "").length) {
         description = best;
+      }
+    }
+
+    // Tier 1b: LinkedIn job-detail column. The per-job description container above can be
+    // missing after a markup change or when the pane has only partly rendered; the detail
+    // column is still job-scoped, unlike `main` (feed, "people you may know", company posts)
+    // which Tier 2 deliberately skips on LinkedIn.
+    if (isLinkedIn && (!description || description.length < 200)) {
+      for (const sel of [
+        "#job-details",
+        ".scaffold-layout__detail",
+        "[data-testid='job-details']",
+        ".job-view-layout",
+        ".jobs-search__job-details",
+      ]) {
+        for (const el of deepQueryAll(sel)) {
+          const text = visibleText(el);
+          if (text.length > (description || "").length && !looksLikeCode(text)) {
+            description = text;
+          }
+        }
+      }
+    }
+
+    // Tier 1c: LinkedIn rendered-text section cut (markup-independent).
+    if (isLinkedIn && (!description || description.length < 200)) {
+      const section = extractLinkedInDescription();
+      if (section.length > (description || "").length && !looksLikeCode(section)) {
+        description = section;
       }
     }
 
@@ -716,7 +808,7 @@
     // know", and company-post noise, so the job-scoped Tier 1 is the only valid source.
     if (!isLinkedIn && (!description || description.length < 200)) {
       const mainText = extractMainContentText();
-      if (mainText.length > (description || "").length) {
+      if (mainText.length > (description || "").length && !looksLikeCode(mainText)) {
         description = mainText;
       }
     }
@@ -725,7 +817,7 @@
     // Never used for LinkedIn, where whole-page text is unrelated to the job.
     if (!isLinkedIn && (!description || description.length < 200)) {
       const bodyText = deepRootsText();
-      if (bodyText.length > (description || "").length) {
+      if (bodyText.length > (description || "").length && !looksLikeCode(bodyText)) {
         description = bodyText;
       }
     }
@@ -744,8 +836,8 @@
     }
 
     return {
-      title: title || document.title || "Target Position",
-      company: company || "Target Company",
+      title: title || document.title || "",
+      company: company || "",
       description: description,
       url: window.location.href,
       location: extractJobLocation(),
@@ -2054,7 +2146,17 @@
         // Other hosts render server-side; a short settle wait covers late hydration.
         const deadline = Date.now() + (isLinkedIn ? 4000 : 1200);
         while (Date.now() < deadline) {
-          if (isLinkedIn && deepQueryAll('[id^="JobDetails_AboutTheJob_"]').length > 0) break;
+          // Any of the known LinkedIn description hooks means the pane has rendered; tying the
+          // wait to a single id prefix burned the full deadline when that markup changed.
+          if (
+            isLinkedIn &&
+            (deepQueryAll('[id^="JobDetails_"]').length > 0 ||
+              deepQueryAll(
+                ".jobs-description__content, .jobs-box__html-content, [class*='jobs-description']"
+              ).length > 0)
+          ) {
+            break;
+          }
           if (isChallengeOrBlockedPage()) break;
           await new Promise((r) => setTimeout(r, 200));
         }
@@ -2072,6 +2174,7 @@
     window.__jobAgentExtractJobInfo = extractJobMetadata;
     window.__jobAgentExtractJobInfoAsync = extractJobInfoAsync;
     window.__jobAgentInspectFormTelemetry = inspectFormTelemetry;
+    window.__jobAgentLooksLikeCode = looksLikeCode;
   } catch (e) {
     /* isolated world should always allow this */
   }
